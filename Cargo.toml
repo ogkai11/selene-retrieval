@@ -115,7 +115,7 @@ windows  = { version = "0.62.2", default-features = false, features = ["std"] } 
 # Amendment 3.13: one rustls crypto provider per process, ring only (aws-lc is banned in
 # deny.toml). Exact pin = the lockfile's rustls (arrives via reqwest/ORT/LanceDB) so the provider
 # we install is the one every TLS client in the graph uses. sr-mcp-server installs it (CO-1).
-rustls   = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls   = { version = "=0.23.48", default-features = false, features = ["ring", "std"] }
 backon   = "1.6.0"
 governor = "0.10.4"
 keyring-core                 = "1.0.1"
