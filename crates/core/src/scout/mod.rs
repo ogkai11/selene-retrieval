@@ -1364,6 +1364,7 @@ impl<'a> Work<'a> {
                         pile,
                         second,
                         texts,
+                        pieces,
                         found: report,
                     })
                 }));
@@ -1389,6 +1390,7 @@ impl<'a> Work<'a> {
                     pile,
                     second,
                     texts,
+                    pieces,
                     found: Ok((claims, leads)),
                 }) => {
                     for &i in &pile {
@@ -1398,7 +1400,7 @@ impl<'a> Work<'a> {
                     }
                     progress(Phase::Reading { files: files.len() });
                     for c in claims {
-                        if let Some(range) = self.check(c, &pile, &texts)
+                        if let Some(range) = self.check(c, &pieces, &texts)
                             && twice
                             && !second
                         {
@@ -1407,7 +1409,7 @@ impl<'a> Work<'a> {
                             }
                         }
                     }
-                    let leads = self.file_lookups(&pile, &texts, leads);
+                    let leads = self.file_lookups(&pieces, &texts, leads);
                     // Keep independent first looks ahead of follow-ups. Nothing
                     // suggested in final verification can start another wave.
                     if origin == Origin::Verify {
@@ -1549,7 +1551,7 @@ impl<'a> Work<'a> {
     /// within the submitted pile and merge repeated hits by reading unit.
     fn file_lookups(
         &mut self,
-        pile: &[usize],
+        pieces: &[Piece],
         texts: &HashMap<FileId, FileText>,
         leads: Vec<Lead>,
     ) -> Vec<Lead> {
@@ -1561,8 +1563,8 @@ impl<'a> Work<'a> {
                 && let Ok(id) = id.trim().parse::<usize>()
                 && span.starts_with(|c: char| c.is_ascii_digit())
             {
-                if let Some(i) = id.checked_sub(1).filter(|i| pile.contains(i)) {
-                    let path = self.name(self.map[i].card);
+                if let Some(p) = Piece::by_id(pieces, id) {
+                    let path = self.name(p.card);
                     other.push(Lead {
                         look_for: format!("{path}:{span}"),
                         why: lead.why,
@@ -1583,17 +1585,14 @@ impl<'a> Work<'a> {
                 other.push(lead);
                 continue;
             };
-            let Some(i) = id
-                .checked_sub(1)
-                .filter(|i| pile.contains(i) && !term.is_empty())
-            else {
+            let Some(p) = Piece::by_id(pieces, id).filter(|_| !term.is_empty()) else {
                 self.coverage.index_notes.push(format!(
                     "Unverified follow-up: {} ({}).",
                     lead.look_for, lead.why
                 ));
                 continue;
             };
-            let card = self.map[i].card;
+            let card = p.card;
             let source = &self.cards[card];
             let needle = term.to_lowercase();
             let path = self.name(card);
@@ -1725,7 +1724,7 @@ impl<'a> Work<'a> {
     fn piece(&self, i: usize) -> Piece {
         let (card, p) = (self.map[i].card, self.part(i));
         Piece {
-            n: i + 1,
+            card,
             file: self.cards[card].file,
             name: self.name(card).replace(['"', '<', '>'], "_"),
             lines: (p.first_line, p.last_line),
@@ -1800,35 +1799,24 @@ impl<'a> Work<'a> {
     fn check(
         &mut self,
         c: Claim,
-        pile: &[usize],
+        pieces: &[Piece],
         texts: &HashMap<FileId, FileText>,
     ) -> Option<std::ops::Range<usize>> {
-        let place = c
-            .file
-            .checked_sub(1)
-            .filter(|i| pile.contains(i))
-            .and_then(|i| {
-                let card = self.map[i].card;
-                let t = texts.get(&self.cards[card].file)?;
-                let mut end = i;
-                while pile.contains(&(end + 1))
-                    && self.map[end + 1].card == card
-                    && self.part(end).last_line.saturating_add(1) == self.part(end + 1).first_line
-                {
-                    end += 1;
-                }
-                let span = self.part(i).first_line..=self.part(end).last_line;
-                let excerpt = FileText {
-                    lines: t
-                        .lines
-                        .iter()
-                        .filter(|(n, _)| span.contains(n))
-                        .cloned()
-                        .collect(),
-                };
-                let at = protocol::locate(&excerpt, &c.quote, c.lines)?;
-                Some((card, at, span))
-            });
+        let place = Piece::by_id(pieces, c.file).and_then(|p| {
+            let card = p.card;
+            let t = texts.get(&p.file)?;
+            let span = p.lines.0..=p.lines.1;
+            let excerpt = FileText {
+                lines: t
+                    .lines
+                    .iter()
+                    .filter(|(n, _)| span.contains(n))
+                    .cloned()
+                    .collect(),
+            };
+            let at = protocol::locate(&excerpt, &c.quote, c.lines)?;
+            Some((card, at, span))
+        });
         let Some((card, (a, b), span)) = place else {
             self.coverage.facts_refused += 1;
             return None;
@@ -2247,8 +2235,8 @@ fn context_text(parts: &[ContextPart], max: usize) -> String {
 
 /// One part as a reader gets it.
 struct Piece {
-    /// Its number on the map.
-    n: usize,
+    /// The source file on the map. Readers see only a batch-local ID.
+    card: usize,
     file: FileId,
     name: String,
     lines: (u32, u32),
@@ -2267,6 +2255,7 @@ struct Report {
     /// Somebody read these parts before.
     second: bool,
     texts: HashMap<FileId, FileText>,
+    pieces: Vec<Piece>,
     found: Result<(Vec<Claim>, Vec<Lead>)>,
 }
 
@@ -2295,7 +2284,7 @@ async fn read_pile(
     let mut claims = Vec::new();
     let mut leads = Vec::new();
     let mut user = head.to_string();
-    for p in pieces {
+    for (i, p) in pieces.iter().enumerate() {
         let t = texts
             .get(&p.file)
             .ok_or_else(|| Error::new(ErrorCode::FileUnreadable))?;
@@ -2308,7 +2297,7 @@ async fn read_pile(
             while let Some((end, _)) = remaining.char_indices().nth(limit) {
                 let (start, tail) = remaining.split_at(end);
                 let part = format!("{n}|{start}\n");
-                user.push_str(&p.wrap(&part));
+                user.push_str(&p.wrap(i + 1, &part));
                 let (c, l) = read_report(desk, user).await?;
                 claims.extend(c);
                 leads.extend(l);
@@ -2320,7 +2309,7 @@ async fn read_pile(
         if body.is_empty() {
             return Err(Error::new(ErrorCode::FileUnreadable));
         }
-        user.push_str(&p.wrap(&body));
+        user.push_str(&p.wrap(i + 1, &body));
     }
     let (c, l) = read_report(desk, user).await?;
     claims.extend(c);
@@ -2329,10 +2318,16 @@ async fn read_pile(
 }
 
 impl Piece {
-    fn wrap(&self, body: &str) -> String {
+    /// A number names exactly one displayed passage, including after coalescing
+    /// adjacent units. Never interpret a guess as an index into the full map.
+    fn by_id(pieces: &[Self], id: usize) -> Option<&Self> {
+        pieces.get(id.checked_sub(1)?)
+    }
+
+    fn wrap(&self, id: usize, body: &str) -> String {
         format!(
             "<file n=\"{}\" path=\"{}\">\n{}</file>\n\n",
-            self.n,
+            id,
             self.name,
             fence(body)
         )

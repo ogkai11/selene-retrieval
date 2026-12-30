@@ -230,6 +230,20 @@ fn number(s: &Shelf, path: &str) -> usize {
     s.cards.iter().position(|c| c.rel_path == path).unwrap() + 1
 }
 
+/// Read the ID actually sent to this reader. It is unrelated to the grading ID.
+fn passage_id(pile: &str, path: &str) -> usize {
+    pile.split("<file n=\"")
+        .skip(1)
+        .find_map(|tag| {
+            let (n, name) = tag.split_once("\" path=\"")?;
+            name.split_once('"')?
+                .0
+                .ends_with(path)
+                .then(|| n.parse().unwrap())
+        })
+        .unwrap_or_else(|| panic!("missing {path} in {pile}"))
+}
+
 fn ask(text: &str, goal: Goal) -> Request<'_> {
     Request {
         goal,
@@ -292,6 +306,7 @@ async fn a_file_no_search_finds_is_read_and_its_facts_are_checked() {
         if !pile.contains("2|    \"Up to date\".into()") || pile.contains("<already_reported>") {
             return Ok(r#"{"facts":[],"leads":[]}"#.into());
         }
+        let status = passage_id(pile, "src/status.rs");
         Ok(format!(
             r#"{{"facts":[
               {{"f":{status},"l":"1-3","q":"\"Up to date\".into()","t":"The line never says a folder is paused.","n":[2],"e":true}},
@@ -439,11 +454,26 @@ async fn essential_parts_get_a_second_look() {
                 !pile.contains("src/status.rs"),
                 "nothing essential in it: {pile}"
             );
-            fact(pause, "paused_at = now()", "The time is kept.", true)
+            fact(
+                passage_id(pile, "src/pause.rs"),
+                "paused_at = now()",
+                "The time is kept.",
+                true,
+            )
         } else if pile.contains("src/pause.rs") {
-            fact(pause, "pub fn pause()", "Pausing starts here.", true)
+            fact(
+                passage_id(pile, "src/pause.rs"),
+                "pub fn pause()",
+                "Pausing starts here.",
+                true,
+            )
         } else {
-            fact(status, "pub fn line()", "The line.", false)
+            fact(
+                passage_id(pile, "src/status.rs"),
+                "pub fn line()",
+                "The line.",
+                false,
+            )
         })
     });
     let out = run(&m, &cfg(), ask("paused", Goal::Prompt), &s)
@@ -524,8 +554,8 @@ async fn the_rounds_end_and_a_lead_that_never_writes_is_an_error() {
 async fn a_reply_continues_from_what_is_known() {
     let s = repo();
     let mut m = Models::new(&[DONE]);
-    let pause = number(&s, "src/pause.rs");
-    m.read = Box::new(move |_| {
+    m.read = Box::new(move |pile| {
+        let pause = passage_id(pile, "src/pause.rs");
         Ok(format!(
             r#"{{"facts":[{{"f":{pause},"l":"2","q":"paused_at = now();","t":"Pausing stamps the time.","n":[1],"e":true}}],"leads":[]}}"#
         ))
@@ -912,8 +942,9 @@ fn the_newest_context_is_kept() {
 async fn facts_only_returns_every_checked_fact_and_uncovered_need_without_a_writer() {
     let s = repo();
     let mut m = Models::new(&[]);
-    m.read = Box::new(|_| {
-        Ok(r#"{"facts":[{"f":2,"l":"2","q":"paused_at = now()","t":"Pausing stamps the time.","n":[1]}]}"#.into())
+    m.read = Box::new(|pile| {
+        assert_eq!(passage_id(pile, "src/pause.rs"), 1);
+        Ok(r#"{"facts":[{"f":1,"l":"2","q":"paused_at = now()","t":"Pausing stamps the time.","n":[1]}]}"#.into())
     });
     let out = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
         .await
