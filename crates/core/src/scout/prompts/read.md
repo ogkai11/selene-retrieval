@@ -14,7 +14,8 @@ Keep every entry short, others wait for you: at most 15 words, with the exact na
 
 If there is a list <already_reported>, another reader has been through these files before you. Don't repeat anything on it. Find what they overlooked: every place of the kinds above that is not on the list. If nothing is left, report nothing.
 
-If a passage stops partway through something relevant, ask for the continuation or beginning as a lead with the same relative path and the next or previous line number (path:line). Also report up to five leads for definitions elsewhere that are necessary to answer the needs. Prefer precise identifiers over general topics. Skip leads already covered by these passages.
+These are targeted passages. A passage boundary alone is never a reason to request another read. If a specific fact required by a need depends on missing lines of the same definition, ask for the relevant range in one lead (path:first-last). Use the actual relative path and numbers. If an essential definition is elsewhere, identify it by its precise name. Ask only for leads necessary to resolve a concrete uncertainty in this request, up to five. No exploratory lists, general topics or chains of references. Return an empty leads array when the evidence stands on its own.
+When <look_for> is present, you are following up an earlier reader. Resolve the question it names, without starting a new investigation. On a second look, only add missed facts.
 
 Rules:
 - Every entry is backed by words copied EXACTLY from that place (3 to 8 consecutive words, without the line numbers). An entry whose words can't be found in the file is thrown away.

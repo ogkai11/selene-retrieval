@@ -169,32 +169,58 @@ pub(super) fn parse_plan(text: &str) -> Option<Plan> {
     (!plan.needs.is_empty()).then_some(plan)
 }
 
-/// Grades of one map part, as map numbers (`must`, `likely`, `maybe`). `None` = not that JSON.
-pub(super) fn parse_sweep(text: &str) -> Option<[Vec<usize>; 3]> {
+/// A number asks for the best local passage of this entry. A location
+/// asks for the specified lines, whether or not a search matched them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Pick {
+    pub entry: usize,
+    pub lines: Option<(u32, u32)>,
+}
+
+pub(super) type Grades = [Vec<Pick>; 3];
+
+pub(super) fn parse_sweep(text: &str) -> Option<Grades> {
     let v = extract_json(text)?;
-    let read = |k: &str| -> Vec<usize> {
+    fn pick(n: &Value) -> Option<Pick> {
+        if let Some(id) = n.as_u64() {
+            return Some(Pick {
+                entry: usize::try_from(id).ok()?,
+                lines: None,
+            });
+        }
+        let s = n.as_str()?.trim();
+        let (id, lines) = match s.split_once(':') {
+            Some((id, r)) => {
+                let (first, last) = r.split_once('-').unwrap_or((r, r));
+                let a = first.trim().parse::<u32>().ok()?;
+                let b = last.trim().parse::<u32>().ok()?;
+                (id, Some((a.min(b), a.max(b))))
+            }
+            None => (s, None),
+        };
+        Some(Pick {
+            entry: id.trim().parse().ok()?,
+            lines,
+        })
+    }
+    let read = |k: &str| -> Vec<Pick> {
         let Some(values) = v.get(k) else {
             return Vec::new();
         };
-        // Zero isn't a map number. Pass it on to mark an ambiguous batch
-        // instead of silently discarding a nomination.
-        let Some(numbers) = values.as_array() else {
-            return vec![0];
+        // Zero isn't a map number. Report any malformed nomination to the caller.
+        let invalid = Pick {
+            entry: 0,
+            lines: None,
         };
-        numbers
-            .iter()
-            .map(|n| {
-                n.as_u64()
-                    .or_else(|| n.as_str().and_then(|s| s.trim().parse().ok()))
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(0)
-            })
-            .collect()
+        let Some(numbers) = values.as_array() else {
+            return vec![invalid];
+        };
+        numbers.iter().map(|n| pick(n).unwrap_or(invalid)).collect()
     };
-    ["must", "likely", "maybe"]
-        .iter()
+    let keys = ["must", "likely", "maybe"];
+    keys.iter()
         .any(|k| v.get(k).is_some())
-        .then(|| [read("must"), read("likely"), read("maybe")])
+        .then(|| keys.map(read))
 }
 
 fn line_range(v: Option<&Value>) -> Option<(u32, u32)> {
@@ -485,8 +511,24 @@ mod tests {
         );
         assert!(parse_plan("{\"intent\":\"x\",\"needs\":[]}").is_none());
         assert_eq!(
-            parse_sweep("{\"must\":[3,\"4\"],\"maybe\":[9]}"),
-            Some([vec![3, 4], vec![], vec![9]])
+            parse_sweep(r#"{"must":[3,"4:12-14"],"maybe":["9"]}"#),
+            Some([
+                vec![
+                    Pick {
+                        entry: 3,
+                        lines: None
+                    },
+                    Pick {
+                        entry: 4,
+                        lines: Some((12, 14))
+                    }
+                ],
+                vec![],
+                vec![Pick {
+                    entry: 9,
+                    lines: None
+                }]
+            ])
         );
         assert!(parse_sweep("{\"files\":[1]}").is_none());
         assert!(parse_sweep("no").is_none());

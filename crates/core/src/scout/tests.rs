@@ -116,6 +116,7 @@ struct Shelf {
     texts: HashMap<FileId, FileText>,
     notes: Vec<String>,
     asked: Mutex<Vec<String>>,
+    focus: Vec<Focus>,
 }
 
 fn shelf(files: &[(&str, &str)]) -> Shelf {
@@ -146,6 +147,7 @@ fn shelf(files: &[(&str, &str)]) -> Shelf {
         texts,
         notes: Vec::new(),
         asked: Mutex::new(Vec::new()),
+        focus: Vec::new(),
     }
 }
 
@@ -201,6 +203,9 @@ impl Library for Shelf {
                 .map(|p| self.lines_with(|l| l.contains(&p.to_lowercase()), limit))
                 .collect())
         })
+    }
+    fn focus<'a>(&'a self, _needs: &'a [String]) -> BoxFuture<'a, Result<Vec<Focus>>> {
+        Box::pin(async { Ok(self.focus.clone()) })
     }
     fn notes(&self) -> BoxFuture<'_, Result<Vec<String>>> {
         Box::pin(async { Ok(self.notes.clone()) })
@@ -954,7 +959,7 @@ async fn failed_map_and_missing_text_are_never_counted_as_success() {
 }
 
 #[tokio::test]
-async fn a_search_selects_small_passages_and_a_grade_selects_the_whole_section() {
+async fn a_search_selects_small_passages_and_an_explicit_range_is_read_in_full() {
     let long = (1..=80)
         .map(|n| format!("fn step{n}() {{ do_work({n}); }}\n"))
         .collect::<String>();
@@ -972,7 +977,7 @@ async fn a_search_selects_small_passages_and_a_grade_selects_the_whole_section()
     assert!(!reads[0].messages[1].content.contains("1|fn step1()"));
     assert_eq!(out.coverage.files_read_in_part, 1);
     m.seen.lock().unwrap().clear();
-    m.sweep = Box::new(|_| Ok(r#"{"likely":[1]}"#.into()));
+    m.sweep = Box::new(|_| Ok(r#"{"likely":["1:1-80"]}"#.into()));
     let out = run(&m, &cfg(), req, &s).await.unwrap();
     assert_eq!(out.coverage.files_read_in_part, 0);
     let sent = m
@@ -1081,4 +1086,69 @@ async fn map_numbers_are_local_and_ambiguous_grades_leave_a_visible_gap() {
             .content
             .contains("src/status.rs")
     );
+}
+
+#[tokio::test]
+async fn a_grade_opens_the_locally_best_passage_even_outside_every_global_hit() {
+    let text = (1..=250)
+        .map(|n| format!("fn step{n}() {{ perform({n}); }}\n"))
+        .collect::<String>();
+    let mut s = shelf(&[("code.rs", &text)]);
+    let file = s.cards[0].file;
+    s.cards[0].parts = outline::passages("rs", &s.texts[&file], 20_000, 420);
+    s.focus = vec![
+        Focus {
+            file,
+            lines: (1, 2),
+            score: 0.2,
+        },
+        Focus {
+            file,
+            lines: (152, 190),
+            score: 0.8,
+        },
+    ];
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["unmatched"]}"#.into();
+    m.sweep = Box::new(|map| {
+        assert!(map.contains("1:step1"));
+        Ok(r#"{"maybe":[1,"1:33"]}"#.into())
+    });
+    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
+        .await
+        .unwrap();
+    let sent = m
+        .requests(protocol::READ)
+        .iter()
+        .map(|r| r.messages[1].content.clone())
+        .collect::<String>();
+    assert!(
+        sent.contains("190|fn step190()")
+            && sent.contains("152|fn step152()")
+            && sent.contains("33|fn step33()")
+    );
+    assert!(!sent.contains("1|fn step1()") && !sent.contains("250|fn step250()"));
+    assert_eq!(out.coverage.files_read_in_part, 1);
+    assert!(out.coverage.not_read.is_empty());
+}
+
+#[tokio::test]
+async fn a_follow_up_cannot_start_a_recursive_survey_and_unresolved_places_stay_visible() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.read = Box::new(|pile| {
+        Ok(if pile.contains("path=\"src/status.rs\"") {
+            r#"{"facts":[],"leads":[{"look_for":"docs/rules.md:2","why":"other rule"}]}"#
+        } else {
+            r#"{"facts":[],"leads":[{"look_for":"src/status.rs:2","why":"the display"}]}"#
+        }
+        .into())
+    });
+    let out = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::READ).len(), 2);
+    assert_eq!(out.coverage.files_considered, 4);
+    assert_eq!(out.coverage.files_read, 2);
+    assert_eq!(out.coverage.not_read, ["docs/rules.md"]);
 }

@@ -20,6 +20,16 @@ const MAX_NODES: usize = 60_000;
 /// A file with extension `ext` as parts of at most `max_chars` characters (with line numbers),
 /// cut between lines, each described in at most `max_outline` characters.
 pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -> Vec<Part> {
+    sections(ext, file, max_chars, max_outline, false)
+}
+
+fn sections(
+    ext: &str,
+    file: &FileText,
+    max_chars: usize,
+    max_outline: usize,
+    numbered: bool,
+) -> Vec<Part> {
     let mut out: Vec<Part> = Vec::new();
     for (n, line) in &file.lines {
         let len = line.chars().count() + 7;
@@ -50,7 +60,17 @@ pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -
         ContentKind::PlainText => Vec::new(),
     }
     .into_iter()
-    .filter_map(|(row, name)| Some((file.lines.get(row)?.0, name)))
+    .filter_map(|(row, name)| {
+        let line = file.lines.get(row)?.0;
+        Some((
+            line,
+            if numbered {
+                format!("{line}:{name}")
+            } else {
+                name
+            },
+        ))
+    })
     .collect();
     for p in &mut out {
         let here = |n: u32| p.first_line <= n && n <= p.last_line;
@@ -71,13 +91,13 @@ pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -
 }
 
 /// Split each map entry into small, disjoint reading units without adding more
-/// lines to the map. A grade requests the whole entry, a search only the units
-/// touching its hit. Both use the same ids for deduplication and follow-ups.
+/// lines to the map. A grade can request a particular line range or the best
+/// local match within the entry. Both use the same ids for deduplication and follow-ups.
 pub fn passages(ext: &str, file: &FileText, section: usize, summary: usize) -> Vec<Part> {
     const PASSAGE: usize = 720;
     let mut lines = file.lines.iter().peekable();
     let mut out: Vec<Part> = Vec::new();
-    for group in parts(ext, file, section, summary) {
+    for group in sections(ext, file, section, summary, true) {
         let mut first = true;
         while let Some((n, line)) = lines.next_if(|(n, _)| *n <= group.last_line) {
             let chars = line.chars().count() + 7;

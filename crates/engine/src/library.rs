@@ -19,7 +19,7 @@ use sr_common::Result;
 use sr_common::error::Error;
 use sr_common::ids::{ContentHash, FileId, FolderId};
 use sr_core::scout::outline::passages;
-use sr_core::scout::{Card, FileText, Found, Library, Part};
+use sr_core::scout::{Card, FileText, Focus, Found, Library, Part};
 
 use crate::EngineHandle;
 use crate::files::{join_rel, normalize_newlines};
@@ -27,7 +27,7 @@ use crate::handle::SearchArgs;
 
 /// A map entry groups several independently searchable passages.
 /// Keep them small enough that several related definitions fit in a single read.
-const PART_CHARS: usize = 3_200;
+const PART_CHARS: usize = 20_000;
 /// Longest outline kept per part; a crowded map shows less of it.
 const OUTLINE_CHARS: usize = 420;
 /// Files read by one blocking task, and tasks at the same time.
@@ -266,6 +266,73 @@ impl Library for ScopeLibrary {
                 }
             }
             Ok(found)
+        })
+    }
+
+    fn focus<'a>(&'a self, needs: &'a [String]) -> BoxFuture<'a, Result<Vec<Focus>>> {
+        Box::pin(async move {
+            let scope = self.scope.clone();
+            let files = self
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let collections: HashSet<_> = self
+                .engine
+                .inner()
+                .cat
+                .read_async({
+                    let scope = scope.clone();
+                    move |c| {
+                        Ok(folders::folders(c)?
+                            .into_iter()
+                            .filter(|f| scope.contains(&f.id))
+                            .map(|f| f.collection_id)
+                            .collect())
+                    }
+                })
+                .await?;
+            let stores = self.engine.inner().registry.all();
+            let mut scores = HashMap::new();
+            for store in stores
+                .into_iter()
+                .filter(|s| collections.contains(&s.collection_id))
+            {
+                let mut queries = Vec::new();
+                // The ordinary need searches just populated this embedder's query cache.
+                for need in needs {
+                    queries.push(store.embedder.embed_query(need).await?);
+                }
+                let filter = sr_core::index::filter::Scope {
+                    collections: vec![store.collection_id],
+                    folders: Some(scope.clone()),
+                };
+                scores.extend(
+                    crate::run_blocking(async move {
+                        store.vectors.survey_scores(&filter, &queries).await
+                    })
+                    .await?,
+                );
+            }
+            self.engine
+                .inner()
+                .cat
+                .read_async(move |c| {
+                    let mut focus = Vec::new();
+                    for file in files {
+                        for piece in chunks::file_chunks(c, file)? {
+                            if let Some(&score) = scores.get(&piece.chunk_id) {
+                                focus.push(Focus {
+                                    file,
+                                    lines: (piece.line_start, piece.line_end),
+                                    score,
+                                });
+                            }
+                        }
+                    }
+                    Ok(focus)
+                })
+                .await
         })
     }
 

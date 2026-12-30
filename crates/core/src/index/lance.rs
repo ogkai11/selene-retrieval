@@ -671,6 +671,49 @@ impl VectorTable {
         Ok(out)
     }
 
+    /// Score every chunk in scope against the survey's needs, including files
+    /// outside the global top hits. Stream batches once, without retaining the vectors.
+    pub async fn survey_scores(
+        &self,
+        scope: &Scope,
+        queries: &[Vec<f32>],
+    ) -> Result<HashMap<ChunkId, f32>> {
+        if queries.is_empty() || queries.iter().any(|v| v.len() != self.dims) {
+            return Err(internal("invalid survey query dimensions"));
+        }
+        let q = self
+            .table
+            .query()
+            .only_if(scope.filter().to_sql())
+            .select(Select::columns(&[COL_CHUNK_ID, COL_VECTOR]));
+        let what = "lance survey scores";
+        guard::unwind(what, async {
+            let mut batches = q.execute().await.map_err(|e| guard::store_error(what, e))?;
+            let mut scores = HashMap::new();
+            while let Some(b) = batches
+                .try_next()
+                .await
+                .map_err(|e| guard::store_error(what, e))?
+            {
+                let ids = str_col(&b, COL_CHUNK_ID)?;
+                let vectors = vec_col(&b)?;
+                for i in 0..b.num_rows() {
+                    if let (Ok(id), Some(v)) =
+                        (ids.value(i).parse::<ChunkId>(), row_vector(vectors, i))
+                    {
+                        let score = queries
+                            .iter()
+                            .map(|q| crate::query::fusion::cosine(&v, q))
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        scores.insert(id, score);
+                    }
+                }
+            }
+            Ok(scores)
+        })
+        .await
+    }
+
     /// Stored vectors by chunk id (MMR, verification).
     pub async fn vectors_by_chunk_id(&self, ids: &[ChunkId]) -> Result<HashMap<ChunkId, Vec<f32>>> {
         let mut out = HashMap::new();

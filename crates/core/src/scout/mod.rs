@@ -101,6 +101,15 @@ pub struct Found {
     pub text: String,
 }
 
+/// A local score is only a locator inside a model-nominated section. It never
+/// decides which files matter or filters a hit or an explicit line request.
+#[derive(Debug, Clone, Copy)]
+pub struct Focus {
+    pub file: FileId,
+    pub lines: (u32, u32),
+    pub score: f32,
+}
+
 /// The indexed files of one scope. Everything here runs on this computer.
 pub trait Library: Send + Sync {
     /// Every indexed file, in path order.
@@ -109,6 +118,11 @@ pub trait Library: Send + Sync {
     fn texts(&self, files: Vec<FileId>) -> BoxFuture<'_, Result<HashMap<FileId, FileText>>>;
     /// Hybrid search, best first.
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> BoxFuture<'a, Result<Vec<Found>>>;
+    /// Best similarity to any plan need for each indexed chunk, including files
+    /// outside the global top hits. Used to open a file at a meaningful passage.
+    fn focus<'a>(&'a self, _needs: &'a [String]) -> BoxFuture<'a, Result<Vec<Focus>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// For each phrase, the lines that contain it literally (any case), at most `limit` each.
     fn exact<'a>(
         &'a self,
@@ -530,7 +544,7 @@ struct MapBatch {
     // Each grader gets small numbers starting at 1. Only the service needs global ids.
     sections: Vec<std::ops::Range<usize>>,
 }
-type Graded = (MapBatch, Option<[Vec<usize>; 3]>);
+type Graded = (MapBatch, Option<protocol::Grades>);
 type Grader<'a> = BoxFuture<'a, Result<Graded>>;
 
 #[derive(Default)]
@@ -563,6 +577,8 @@ struct Work<'a> {
     several_folders: bool,
     context: String,
     plan: Plan,
+    focus: HashMap<usize, Focus>,
+    chunks: HashMap<FileId, Vec<Focus>>,
     claimed: BTreeMap<usize, Claimed>,
     /// Every claim of the whole survey ([`Looked`]).
     seen: BTreeMap<usize, Claimed>,
@@ -611,6 +627,8 @@ impl<'a> Work<'a> {
             req,
             lib,
             plan: Plan::default(),
+            focus: HashMap::new(),
+            chunks: HashMap::new(),
             claimed: BTreeMap::new(),
             seen: BTreeMap::new(),
             facts: Vec::new(),
@@ -800,7 +818,31 @@ impl<'a> Work<'a> {
             }
         }
         let exact = self.plan.exact.clone();
-        self.gather(&searches, &exact).await
+        self.gather(&searches, &exact).await?;
+        if self.desk.cfg.wide && self.cards.iter().any(|c| c.parts.len() > 1) {
+            // The global top hits cannot locate a passage in a file only the
+            // grader found. Rank inside every such file as well.
+            match self.lib.focus(&self.plan.needs).await {
+                Ok(scores) => {
+                    for f in scores {
+                        if let Some(&card) = self.by_file.get(&f.file) {
+                            self.chunks.entry(f.file).or_default().push(f);
+                            let parts = &self.cards[card].parts;
+                            let k = parts.partition_point(|p| p.last_line < f.lines.0);
+                            for (j, _) in parts.iter().enumerate().skip(k).take_while(|(_, p)| p.first_line <= f.lines.1) {
+                                let best = self.focus.entry(self.starts[card] + j).or_insert(f);
+                                if f.score > best.score {
+                                    *best = f;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) if is_final(&e) => return Err(e),
+                Err(_) => self.coverage.index_notes.push("Local ranking inside files failed. Unlocated nominations use the start of the entry.".into()),
+            }
+        }
+        Ok(())
     }
 
     async fn make_plan(&self, first: &[Found]) -> Result<Plan> {
@@ -903,6 +945,11 @@ impl<'a> Work<'a> {
             let spot = self.map[section.start];
             let p = self.part(section.start);
             let outline: String = p.outline.chars().take(per_line).collect();
+            let outline = format!(
+                "{}-{} {outline}",
+                p.first_line,
+                self.part(section.end - 1).last_line
+            );
             let name = self.name(spot.card);
             if let Some((text, ids)) = parts.last_mut() {
                 let n = ids.sections.len() + 1;
@@ -965,21 +1012,67 @@ impl<'a> Work<'a> {
         sweep
     }
 
+    /// Open the whole winning indexed passage, even across unit boundaries.
+    fn best_passage(&self, positions: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let best = positions.into_iter().max_by(|a, b| {
+            let score = |i: &usize| self.focus.get(i).map_or(f32::NEG_INFINITY, |f| f.score);
+            score(a).total_cmp(&score(b)).then_with(|| b.cmp(a))
+        });
+        match best {
+            Some(i) => match self.focus.get(&i) {
+                Some(f) => self.parts_at(self.map[i].card, Some(f.lines)),
+                None => vec![i],
+            },
+            None => Vec::new(),
+        }
+    }
+
+    /// A single landmark names a definition. Include its containing indexed
+    /// chunk, not just the edge of a unit on which its declaration landed.
+    fn at_location(&self, card: usize, (a, b): (u32, u32)) -> Vec<usize> {
+        let mut lines = (a, b);
+        if a == b
+            && let Some(chunk) = self
+                .chunks
+                .get(&self.cards[card].file)
+                .into_iter()
+                .flatten()
+                .filter(|f| f.lines.0 <= a && a <= f.lines.1)
+                .max_by(|x, y| x.score.total_cmp(&y.score))
+        {
+            lines = chunk.lines;
+        }
+        self.parts_at(card, Some(lines))
+    }
+
     fn apply_grades(&mut self, (ids, grades): Graded) {
         let Some(grades) = grades else {
             self.not_read.extend(ids.sections.into_iter().flatten());
             return;
         };
         let mut invalid = false;
-        for (grade, numbers) in (0u8..).zip(grades) {
-            for n in numbers {
-                if let Some(section) = n.checked_sub(1).and_then(|k| ids.sections.get(k)) {
-                    for i in section.clone() {
-                        let c = self.claimed.entry(i).or_default();
-                        c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
-                    }
-                } else {
+        for (grade, picks) in (0u8..).zip(grades) {
+            for pick in picks {
+                let Some(section) = pick.entry.checked_sub(1).and_then(|k| ids.sections.get(k))
+                else {
                     invalid = true;
+                    continue;
+                };
+                let mut selected = Vec::new();
+                if let Some((a, b)) = pick.lines {
+                    let card = self.map[section.start].card;
+                    // A model may follow a definition beyond the end of its map row.
+                    selected = self.at_location(card, (a, b));
+                    if selected.is_empty() {
+                        self.coverage.index_notes.push(format!("No indexed lines at {}:{a}-{b}. Opened the closest match in that entry.", self.name(card)));
+                    }
+                }
+                if selected.is_empty() {
+                    selected.extend(self.best_passage(section.clone()));
+                }
+                for i in selected {
+                    let c = self.claimed.entry(i).or_default();
+                    c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
                 }
             }
         }
@@ -1076,6 +1169,7 @@ impl<'a> Work<'a> {
         let head = self.reader_head();
         let parallel = desk.cfg.parallel.max(1);
         let mut taken: HashSet<usize> = HashSet::new();
+        let mut unresolved = BTreeSet::new();
         // Parts with essential facts, and how many: where a second look pays most.
         let mut essential: BTreeMap<usize, usize> = BTreeMap::new();
         let mut files: HashSet<FileId> = self.read.iter().map(|k| k.0).collect();
@@ -1093,10 +1187,20 @@ impl<'a> Work<'a> {
                         (self.claimed[i].tier(), std::cmp::Reverse(essential[i]), *i)
                     });
                     pile = self.next_pile(open);
-                    essential.retain(|i, _| !pile.contains(i));
                 }
                 if pile.is_empty() {
                     break;
+                }
+                // Don't launch a fresh process for each individual lead while
+                // many other readers are still returning work to combine with it.
+                if readers > parallel / 2
+                    && pile.iter().map(|&i| self.part(i).chars).sum::<usize>()
+                        < desk.cfg.limits.read_part / 2
+                {
+                    break;
+                }
+                if second {
+                    essential.retain(|i, _| !pile.contains(i));
                 }
                 taken.extend(&pile);
                 let mut head = self.pile_head(&head, look_for, &pile);
@@ -1161,23 +1265,13 @@ impl<'a> Work<'a> {
                             && twice
                             && !second
                         {
-                            // Revisit the selected neighbourhood, including the continuation
-                            // of a definition, not just the unit containing the quote.
-                            let mut start = i;
-                            while self.part(start).continuation {
-                                start -= 1;
-                            }
-                            for j in start..self.map.len() {
-                                if j != start && !self.part(j).continuation {
-                                    break;
-                                }
-                                if pile.contains(&j) {
-                                    *essential.entry(j).or_default() += 1;
-                                }
-                            }
+                            *essential.entry(i).or_default() += 1;
                         }
                     }
-                    let fresh = self.new_leads(leads);
+                    // Readers may open necessary definitions one hop away.
+                    // Reports from those follow-ups and second looks are terminal.
+                    let explore = !second && pile.iter().any(|i| self.claimed[i].why.is_empty());
+                    let fresh = self.new_leads(leads, explore, &mut unresolved);
                     if !fresh.is_empty() {
                         running.push(Box::pin(async move {
                             let mut found = Vec::with_capacity(fresh.len());
@@ -1241,6 +1335,7 @@ impl<'a> Work<'a> {
             self.coverage.files_considered =
                 self.coverage.files_considered.saturating_sub(failed.len());
         }
+        self.not_read.extend(unresolved);
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
         not_read.retain(|i| !self.read.contains(&self.read_key(*i)));
@@ -1280,7 +1375,10 @@ impl<'a> Work<'a> {
             return Vec::new();
         };
         let tier = self.claimed[&first].tier();
-        open.retain(|i| self.claimed[i].tier() == tier);
+        let follow_up = !self.claimed[&first].why.is_empty();
+        open.retain(|i| {
+            self.claimed[i].tier() == tier && self.claimed[i].why.is_empty() != follow_up
+        });
         open.sort_by_key(|i| i.abs_diff(first));
         let (mut used, mut pile) = (0, Vec::new());
         for i in open {
@@ -1296,12 +1394,32 @@ impl<'a> Work<'a> {
     }
 
     /// A named location can be resolved directly, even after the search allowance.
-    fn new_leads(&mut self, leads: Vec<Lead>) -> Vec<Lead> {
+    fn new_leads(
+        &mut self,
+        leads: Vec<Lead>,
+        explore: bool,
+        unresolved: &mut BTreeSet<usize>,
+    ) -> Vec<Lead> {
         let mut fresh = Vec::new();
         for l in leads {
             if !self.leads.iter().any(|x| x.look_for == l.look_for) {
                 self.leads.push(l.clone());
-                if (l.look_for.contains(':') || self.lead_searches >= LEADS)
+                let named = Self::has_lines(&l.look_for);
+                if !explore {
+                    let direct = self.find_parts(&l.look_for);
+                    let requested = if named {
+                        direct
+                    } else {
+                        self.best_passage(direct)
+                    };
+                    if requested.is_empty() {
+                        self.coverage
+                            .index_notes
+                            .push(format!("Unverified follow-up: {} ({}).", l.look_for, l.why));
+                    } else {
+                        unresolved.extend(requested);
+                    }
+                } else if (named || self.lead_searches >= LEADS)
                     && !self.find_parts(&l.look_for).is_empty()
                 {
                     self.follow(&l, &[]);
@@ -1318,10 +1436,23 @@ impl<'a> Work<'a> {
         fresh
     }
 
+    fn has_lines(name: &str) -> bool {
+        name.rsplit_once(':')
+            .is_some_and(|(_, line)| line.starts_with(|c: char| c.is_ascii_digit()))
+    }
+
     /// The places a lead points to are wanted now, with the reader's reason.
     fn follow(&mut self, lead: &Lead, hits: &[Found]) {
         self.note_found(hits);
-        let mut at: BTreeSet<usize> = self.find_parts(&lead.look_for).into_iter().collect();
+        let direct = self.find_parts(&lead.look_for);
+        let mut at = BTreeSet::new();
+        if Self::has_lines(&lead.look_for) {
+            at.extend(direct);
+        } else {
+            // An unqualified file name is a request to locate the definition.
+            // It is not a request for the entire file.
+            at.extend(self.best_passage(direct));
+        }
         for f in hits {
             if let Some(&card) = self.by_file.get(&f.file) {
                 at.extend(self.parts_at(card, Some((f.line_start, f.line_end))));
@@ -1786,7 +1917,10 @@ impl<'a> Work<'a> {
         let spent = self.desk.spent.lock().map(|s| *s).unwrap_or_default();
         tracing::info!(target: "sr_core::scout",
             files = coverage.files_in_scope, considered = coverage.files_considered,
-            read = coverage.files_read, facts = coverage.facts, refused = coverage.facts_refused,
+            read = coverage.files_read, partial = coverage.files_read_in_part,
+            not_read = coverage.not_read.len(), facts = coverage.facts, refused = coverage.facts_refused,
+            lead_searches = self.lead_searches, leads = self.leads.len(),
+            input_tokens = spent.lead_input + spent.reader_input, output_tokens = spent.lead_output + spent.reader_output,
             rounds = coverage.rounds, calls = spent.calls,
             ms = u64::try_from(self.desk.started.elapsed().as_millis()).unwrap_or(u64::MAX), "survey done");
         Survey {
