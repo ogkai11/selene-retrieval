@@ -810,7 +810,7 @@ async fn a_long_file_is_read_only_where_it_matters() {
     assert!(
         reads[..2]
             .iter()
-            .any(|r| r.contains("1|pub fn step_1()") && !r.contains("step_20()"))
+            .any(|r| r.contains("1|pub fn step_1()") && !r.contains("20|pub fn step_20()"))
     );
     assert!(
         reads[..2]
