@@ -149,8 +149,9 @@ pub const DEFAULT_IGNORED_GLOBS: &[&str] = &[
 /// ones are indexed and indexed long-line JSON files are checked again (docs/06 change 5).
 /// 2: [`CARGO_SOURCE_DIRS`] inside Cargo sources (e.g. `crates/x/build/*.rs`). 3 (2026-11-09):
 /// GDScript and Godot's text formats, the other code types the audit added, Godot's caches and
-/// sidecars, and the Code preset's data rule.
-pub const IGNORE_DEFAULTS_VERSION: u32 = 3;
+/// sidecars, and the Code preset's data rule. 4 (2026-12-30): installer scripts, system
+/// descriptions and a few more text formats.
+pub const IGNORE_DEFAULTS_VERSION: u32 = 4;
 
 /// `meta` key holding the [`IGNORE_DEFAULTS_VERSION`] the folders were last scanned with.
 pub const META_IGNORE_DEFAULTS_VERSION: &str = "ignore_defaults_version";
@@ -324,6 +325,14 @@ const BINARY_EXTS: &[&str] = &[
     "apk",
     "ipa",
 ];
+
+/// Whether a file of this type could hold text somebody misses in the results (used only to say what
+/// was left out).
+pub fn may_be_text(ext: &str) -> bool {
+    ![BINARY_EXTS, IMAGE_EXTS, FONT_EXTS, MEDIA_EXTS, ARCHIVE_EXTS]
+        .iter()
+        .any(|list| list.contains(&ext))
+}
 
 /// Why a path is not cataloged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

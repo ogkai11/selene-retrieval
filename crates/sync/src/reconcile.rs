@@ -182,7 +182,12 @@ pub struct ScanStats {
     pub rejected: u64,
     pub errors: u64,
     pub partial: bool,
+    /// [`walker::WalkStats::other_types`]: what the folder holds and search can't see.
+    pub other_types: std::collections::BTreeMap<String, u64>,
 }
+
+/// `other_types` in `folders.stats_json`.
+pub const STAT_OTHER_TYPES: &str = "other_types";
 
 impl ScanStats {
     fn add(&mut self, o: &BatchCounts) {
@@ -206,6 +211,7 @@ impl ScanStats {
             "skipped": self.skipped, "deleted": self.deleted,
             "kept_unseen": self.kept_unseen, "excluded": self.excluded, "rejected": self.rejected,
             "errors": self.errors, "partial": self.partial,
+            STAT_OTHER_TYPES: self.other_types,
         })
     }
 }
@@ -389,6 +395,7 @@ fn record_skip_reason(stats: &mut ScanStats, w: &walker::WalkStats) {
     stats.excluded = w.excluded_default + w.excluded_user + w.not_included + w.secret;
     stats.rejected = w.rejected + w.links_skipped;
     stats.errors = w.errors;
+    stats.other_types = w.other_types.clone();
 }
 
 /// Priority of the jobs a run creates.

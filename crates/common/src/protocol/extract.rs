@@ -93,6 +93,13 @@ impl DocKind {
             | "bazel" | "mk" | "mak" | "dockerfile" | "xaml" | "csproj" | "fsproj" | "vbproj"
             | "erb" | "ejs" | "hbs" | "twig" | "liquid" | "pug" | "cshtml" | "razor" | "jinja"
             | "j2" | "sass" | "styl" => DocKind::Code,
+            // 2026-12-30: installers, services and system descriptions. The survey missed an
+            // uninstall script because nobody could see it.
+            "nsi" | "nsh" | "iss" | "wxs" | "wxi" | "wxl" | "manifest" | "rc" | "reg" | "inf"
+            | "service" | "socket" | "timer" | "desktop" | "plist" | "entitlements"
+            | "xcconfig" | "applescript" | "gemspec" | "podspec" | "rake" | "gn" | "gni"
+            | "just" | "nu" | "awk" | "http" | "rego" | "cue" | "jsonnet" | "libsonnet" | "kdl"
+            | "ron" | "dhall" | "wit" | "capnp" | "fbs" | "avsc" => DocKind::Code,
             _ => return None,
         })
     }
