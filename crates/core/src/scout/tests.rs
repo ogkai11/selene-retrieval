@@ -10,8 +10,6 @@ type Model = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 /// Answers by role.
 struct Models {
     plan: String,
-    /// Path list → direct nominations and requests for outlines.
-    paths: Model,
     /// Map part → grades JSON.
     sweep: Model,
     /// Reader's pile → report JSON.
@@ -26,7 +24,6 @@ impl Models {
     fn new(decide: &[&str]) -> Self {
         Self {
             plan: r#"{"intent":"make paused folders visible","needs":["Where is a paused folder checked?","Which text says it?"],"searches":["folder paused state"],"exact":["paused_at"]}"#.into(),
-            paths: Box::new(|_| Ok(r#"{"inspect":[]}"#.into())),
             sweep: Box::new(|_| Ok(r#"{"must":[],"likely":[],"maybe":[]}"#.into())),
             read: Box::new(|_| Ok(r#"{"facts":[],"leads":[]}"#.into())),
             wait_for: None,
@@ -81,8 +78,6 @@ impl LlmProvider for Models {
             let (system, user) = (&req.messages[0].content, &req.messages[1].content);
             let text = if system == protocol::PLAN {
                 self.plan.clone()
-            } else if system == protocol::PATHS {
-                (self.paths)(user)?
             } else if system == protocol::SWEEP {
                 (self.sweep)(user)?
             } else if system == protocol::READ {
@@ -165,6 +160,32 @@ fn shelf(files: &[(&str, &str)]) -> Shelf {
 }
 
 impl Shelf {
+    /// Force specific passage boundaries to test continuations independent of line length.
+    fn split_first_file(&mut self, ranges: &[(u32, u32)]) {
+        let card = &mut self.cards[0];
+        let text = &self.texts[&card.file];
+        card.parts = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, &(first_line, last_line))| Part {
+                first_line,
+                last_line,
+                chars: text
+                    .lines
+                    .iter()
+                    .filter(|(n, _)| (first_line..=last_line).contains(n))
+                    .map(|(_, line)| line.chars().count() + 7)
+                    .sum(),
+                outline: if i == 0 {
+                    card.parts[0].outline.clone()
+                } else {
+                    String::new()
+                },
+                continuation: i > 0,
+            })
+            .collect();
+    }
+
     fn lines_with(&self, hit: impl Fn(&str) -> bool, limit: usize) -> Vec<Found> {
         let mut out = Vec::new();
         for c in &self.cards {
@@ -1378,21 +1399,20 @@ async fn an_early_follow_up_cannot_consume_a_later_independent_request() {
 }
 
 #[tokio::test]
-async fn progressive_review_keeps_search_and_direct_and_expanded_picks_independent() {
+async fn the_plan_cannot_hide_any_outline_from_the_independent_reviewer() {
     let s = repo();
     let mut m = Models::new(&[]);
     m.plan = r#"{"needs":["paused_at"],"map":"progressive"}"#.into();
-    m.paths = Box::new(|map| {
-        assert!(map.contains("1 docs/rules.md\n"));
-        assert!(map.contains("2 src/pause.rs\n3 ./status.rs\n4 ./unrelated.rs\n"));
-        assert!(map.contains("<needs>") && map.contains("paused_at"));
-        Ok(r#"{"maybe":[1],"inspect":[3,4]}"#.into())
-    });
     m.sweep = Box::new(|map| {
-        assert!(map.contains("1 src/status.rs 1-3 line"));
-        assert!(map.contains("2 ./unrelated.rs 1-1 add"));
-        assert!(!map.contains("docs/rules.md") && !map.contains("src/pause.rs"));
-        Ok(r#"{"must":["1:2"]}"#.into())
+        assert!(
+            map.contains("1 docs/rules.md 1-2 ") && map.contains("Rules"),
+            "{map}"
+        );
+        assert!(map.contains("2 src/pause.rs 1-3 pause"), "{map}");
+        assert!(map.contains("3 src/status.rs 1-3 line"), "{map}");
+        assert!(map.contains("4 src/unrelated.rs 1-1 add"), "{map}");
+        assert!(map.contains("find it") && !map.contains("<needs>"));
+        Ok(r#"{"maybe":[1],"must":["3:2"]}"#.into())
     });
     let out = run(&m, &cfg(), ask("find it", Goal::Facts), &s)
         .await
@@ -1415,85 +1435,26 @@ async fn progressive_review_keeps_search_and_direct_and_expanded_picks_independe
 }
 
 #[tokio::test]
-async fn uncertain_path_review_falls_back_to_all_affected_outlines() {
+async fn searches_keep_alternative_names_each_need_and_exact_terms() {
     let s = repo();
     let mut m = Models::new(&[]);
-    m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
-    m.paths = Box::new(|map| {
-        Ok(if map.contains("4 ./unrelated.rs") {
-            r#"{"must":[1],"inspect":[999]}"#
-        } else {
-            r#"{"inspect":[999]}"#
-        }
-        .into())
-    });
-    m.sweep = Box::new(|map| {
-        assert!(map.contains("1 docs/rules.md ") && map.contains("4 ./unrelated.rs "));
-        Ok(r#"{"likely":[4]}"#.into())
-    });
-    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
+    m.plan = r#"{"needs":["plain words","up to date"],"searches":["find it","paused_at","plain words"],"exact":["add()"]}"#.into();
+    let out = run(&m, &cfg(), ask("find it", Goal::Facts), &s)
         .await
         .unwrap();
-    assert_eq!(out.coverage.files_read, 2);
-    assert_eq!(out.coverage.files_considered, 4);
+    let mut asked = s.asked.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, ["find it", "paused_at", "plain words", "up to date"]);
+    assert_eq!(out.coverage.files_read, 4);
     assert!(out.coverage.not_read.is_empty());
-    assert_eq!(m.requests(protocol::PATHS).len(), 3);
-    assert_eq!(m.requests(protocol::SWEEP).len(), 1);
 }
 
 #[tokio::test]
-async fn repair_path_reviews_before_expanding_only_unresolved_files() {
-    let s = repo();
-    let mut m = Models::new(&[]);
-    m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
-    m.paths = Box::new(|map| {
-        Ok(if map.contains("4 ./unrelated.rs") {
-            "invalid"
-        } else if map.contains("1 docs/rules.md") {
-            r#"{"must":[1],"inspect":[2]}"#
-        } else {
-            assert!(map.contains("1 src/status.rs"));
-            r#"{"must":[1]}"#
-        }
-        .into())
-    });
-    m.sweep = Box::new(|map| {
-        assert!(map.contains("1 src/pause.rs "));
-        assert!(
-            !map.contains("rules.md")
-                && !map.contains("status.rs")
-                && !map.contains("unrelated.rs")
-        );
-        Ok(r#"{"likely":[1]}"#.into())
-    });
-    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
-        .await
-        .unwrap();
-    assert_eq!(out.coverage.files_read, 3);
-    assert_eq!(out.coverage.files_considered, 4);
-    assert!(out.coverage.not_read.is_empty());
-    assert_eq!(m.requests(protocol::PATHS).len(), 3);
-    assert_eq!(m.requests(protocol::SWEEP).len(), 1);
-}
-
-#[tokio::test]
-async fn overlapping_indexed_ranges_are_delivered_once_without_unrelated_neighbors() {
+async fn overlapping_selections_share_the_surrounding_passage_once() {
     let text = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
     let mut s = shelf(&[("lines.txt", &text)]);
     let file = s.cards[0].file;
-    s.cards[0].parts = outline::aligned_passages(
-        "txt",
-        &s.texts[&file],
-        20_000,
-        420,
-        [(1, 3), (4, 8), (7, 10), (11, 12)].into_iter(),
-    );
-    let spans: Vec<_> = s.cards[0]
-        .parts
-        .iter()
-        .map(|p| (p.first_line, p.last_line))
-        .collect();
-    assert_eq!(spans, [(1, 3), (4, 6), (7, 8), (9, 10), (11, 12)]);
+    s.cards[0].parts = outline::passages("txt", &s.texts[&file], 20_000, 420);
     let mut m = Models::new(&[]);
     m.plan = r#"{"needs":["no matching query"]}"#.into();
     m.sweep = Box::new(|_| Ok(r#"{"must":["1:4-8"],"maybe":["1:7-10"]}"#.into()));
@@ -1504,13 +1465,10 @@ async fn overlapping_indexed_ranges_are_delivered_once_without_unrelated_neighbo
     assert_eq!(reads.len(), 1);
     let sent = &reads[0].messages[1].content;
     for n in 1..=12 {
-        assert_eq!(
-            sent.matches(&format!("{n}|line {n}\n")).count(),
-            usize::from((4..=10).contains(&n))
-        );
+        assert_eq!(sent.matches(&format!("{n}|line {n}\n")).count(), 1);
     }
     assert!(out.coverage.not_read.is_empty());
-    assert_eq!(out.coverage.files_read_in_part, 1);
+    assert_eq!(out.coverage.files_read_in_part, 0);
 }
 
 #[tokio::test]
@@ -1647,14 +1605,7 @@ async fn verify_all_parts_of_a_decision_even_when_the_quote_is_in_one_part() {
         "policy.txt",
         "a shared condition\nonly if active\ndeny with the original message\n",
     )]);
-    let file = s.cards[0].file;
-    s.cards[0].parts = outline::aligned_passages(
-        "txt",
-        &s.texts[&file],
-        20_000,
-        420,
-        [(1, 1), (2, 3)].into_iter(),
-    );
+    s.split_first_file(&[(1, 1), (2, 3)]);
     let mut m = Models::new(&[]);
     m.sweep = Box::new(|_| Ok(r#"{"must":["1:1-3"]}"#.into()));
     m.read = Box::new(|pile| {
@@ -1689,14 +1640,7 @@ async fn a_numbered_continuation_stays_inside_its_readers_files() {
         ("a.txt", "find this line\nother rules\nlast exception"),
         ("b.txt", "private unrelated text"),
     ]);
-    let file = s.cards[0].file;
-    s.cards[0].parts = outline::aligned_passages(
-        "txt",
-        &s.texts[&file],
-        20_000,
-        420,
-        [(1, 1), (2, 2), (3, 3)].into_iter(),
-    );
+    s.split_first_file(&[(1, 1), (2, 2), (3, 3)]);
     let mut m = Models::new(&[]);
     m.read = Box::new(|pile| {
         assert!(!pile.contains("private unrelated text"));
@@ -1721,13 +1665,9 @@ async fn a_fragmented_export_gets_its_first_body_chunk_and_attached_documentatio
     let text = "function unrelated() {}\n\n/** An explicit request needs no card. */\nexport function check(member) {\n  if (member.asked) return true;\n  return member.confirmed;\n}\nfunction other() {}";
     let mut s = shelf(&[("policy.js", text)]);
     let file = s.cards[0].file;
-    (s.cards[0].parts, s.cards[0].declarations) = outline::aligned_with_declarations(
-        "js",
-        &s.texts[&file],
-        20_000,
-        420,
-        [(1, 2), (3, 3), (4, 4), (4, 5), (6, 7), (8, 8)].into_iter(),
-    );
+    s.cards[0].declarations =
+        outline::passages_with_declarations("js", &s.texts[&file], 20_000, 420).1;
+    s.split_first_file(&[(1, 2), (3, 3), (4, 4), (5, 5), (6, 7), (8, 8)]);
     s.focus = vec![
         Focus {
             file,

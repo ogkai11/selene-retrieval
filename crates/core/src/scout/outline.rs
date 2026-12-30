@@ -104,34 +104,20 @@ fn sections(
 /// lines to the map. A grade can request a particular line range or the best
 /// local match within the entry. Both use the same ids for deduplication and follow-ups.
 pub fn passages(ext: &str, file: &FileText, section: usize, summary: usize) -> Vec<Part> {
-    aligned_passages(ext, file, section, summary, std::iter::empty())
-}
-
-/// Partition on indexed chunk edges as well as section boundaries. A hit then
-/// opens exactly the lines the embedder saw, without also opening the tail of
-/// the preceding chunk and the start of the next one. Overlap stays shared.
-pub fn aligned_passages(
-    ext: &str,
-    file: &FileText,
-    section: usize,
-    summary: usize,
-    chunks: impl Iterator<Item = (u32, u32)>,
-) -> Vec<Part> {
-    aligned_with_declarations(ext, file, section, summary, chunks).0
+    passages_with_declarations(ext, file, section, summary).0
 }
 
 /// Return the same passage map and, from the same parse, the callable ranges
 /// in source order. Locating a passage never depends on a successful parse.
-pub fn aligned_with_declarations(
+pub fn passages_with_declarations(
     ext: &str,
     file: &FileText,
     section: usize,
     summary: usize,
-    chunks: impl Iterator<Item = (u32, u32)>,
 ) -> (Vec<Part>, Vec<Declaration>) {
     const PASSAGE: usize = 720;
-    let cuts: std::collections::HashSet<_> =
-        chunks.flat_map(|(a, b)| [a, b.saturating_add(1)]).collect();
+    // Chunk edges are a property of the search index. Keep surrounding lines
+    // together so even a one-line hit can show the branch it belongs to.
     let mut lines = file.lines.iter().peekable();
     let mut out: Vec<Part> = Vec::new();
     let (groups, declarations) = sections(ext, file, section, summary, true);
@@ -140,7 +126,6 @@ pub fn aligned_with_declarations(
         while let Some((n, line)) = lines.next_if(|(n, _)| *n <= group.last_line) {
             let chars = line.chars().count() + 7;
             if !first
-                && !cuts.contains(n)
                 && let Some(last) = out.last_mut()
                 && last.chars + chars <= PASSAGE
             {
@@ -448,9 +433,7 @@ mod tests {
                 (30, "}".into()),
             ],
         };
-        let chunks = [(15, 21), (22, 22), (22, 25), (29, 30)];
-        let (units, declarations) =
-            aligned_with_declarations("js", &src, 70, 40, chunks.into_iter());
+        let (units, declarations) = passages_with_declarations("js", &src, 70, 40);
         assert_eq!(
             declarations,
             [Declaration {
@@ -459,11 +442,8 @@ mod tests {
                 docs: Some((20, 21)),
             }]
         );
-        assert!(
-            units
-                .iter()
-                .any(|p| (p.first_line, p.last_line) == (22, 22))
-        );
+        assert!(units.len() > 1);
+        assert_eq!(units[0].first_line, 15);
         assert_eq!(units.last().unwrap().last_line, 30);
     }
 
@@ -472,8 +452,7 @@ mod tests {
         let src = file(
             "const old = 1; // old\n// first\n// second\nexport const run = () => {\n  return old;\n};\n// detached\n\nfunction stop() {}",
         );
-        let (_, declarations) =
-            aligned_with_declarations("ts", &src, 2000, 200, std::iter::empty());
+        let (_, declarations) = passages_with_declarations("ts", &src, 2000, 200);
         assert_eq!(
             declarations,
             [
@@ -495,8 +474,7 @@ mod tests {
     fn duplicate_names_keep_both_bodies_and_text_has_no_declarations() {
         let src =
             file("impl A {\n    /// A's rule.\n    fn save() {}\n}\nimpl B {\n    fn save() {}\n}");
-        let (_, declarations) =
-            aligned_with_declarations("rs", &src, 2000, 200, std::iter::empty());
+        let (_, declarations) = passages_with_declarations("rs", &src, 2000, 200);
         assert_eq!(
             declarations,
             [
@@ -512,7 +490,7 @@ mod tests {
                 }
             ]
         );
-        let (_, docs) = aligned_with_declarations("txt", &src, 2000, 200, std::iter::empty());
+        let (_, docs) = passages_with_declarations("txt", &src, 2000, 200);
         assert!(docs.is_empty());
     }
 
@@ -561,8 +539,7 @@ mod tests {
             ),
         ] {
             let o = outline(ext, src, 400);
-            let (_, declarations) =
-                aligned_with_declarations(ext, &file(src), 2000, 400, std::iter::empty());
+            let (_, declarations) = passages_with_declarations(ext, &file(src), 2000, 400);
             assert!(!declarations.is_empty(), "{ext}: missing callable");
             for w in want {
                 assert!(o.split(", ").any(|n| n == w), "{ext}: {w} missing in {o:?}");
