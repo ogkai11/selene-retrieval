@@ -225,6 +225,7 @@ fn ask(text: &str, goal: Goal) -> Request<'_> {
 fn cfg() -> ScoutConfig {
     ScoutConfig {
         lead_model: "lead".into(),
+        sweep_model: "grader".into(),
         reader_model: "fast".into(),
         limits: Limits {
             read_all: 0,
@@ -317,11 +318,12 @@ async fn roles_use_their_models_and_purposes() {
     run(&m, &c, ask("paused", Goal::Prompt), &s).await.unwrap();
     for (system, model, purpose) in [
         (protocol::PLAN, "lead", Purpose::Enhance),
-        (protocol::SWEEP, "fast", Purpose::Survey),
+        (protocol::SWEEP, "grader", Purpose::Survey),
         (protocol::READ, "fast", Purpose::Survey),
     ] {
         let r = m.requests(system);
         assert!(!r.is_empty());
+        assert!(r.iter().all(|r| r.effort == Some(Effort::Low)));
         assert!(
             r.iter().all(|r| r.model == model && r.purpose == purpose),
             "{model}"

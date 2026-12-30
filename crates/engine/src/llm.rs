@@ -69,7 +69,8 @@ pub struct LlmSlot {
     pub display_name: String,
     /// The user's model, else empty (the provider's registry default is used).
     pub model: String,
-    /// The provider's fast model for reading many files at once (empty = `model`).
+    pub sweeper: String,
+    /// The provider's model for reading many files at once (empty = `model`).
     pub reader: String,
     /// Requests at the same time that suit this provider ([`sr_core::scout::ScoutConfig`]).
     pub parallel: usize,
@@ -542,6 +543,7 @@ impl EngineHandle {
                 provider_id: o.provider_id.clone(),
                 display_name: o.display_name.clone(),
                 model: s.provider.default_model.clone().unwrap_or_default(),
+                sweeper: String::new(),
                 reader: String::new(),
                 parallel: PARALLEL_API,
                 llm: o.llm.clone(),
@@ -555,6 +557,9 @@ impl EngineHandle {
             },
         };
         let slot = slot.map(|mut x| {
+            if let Some(r) = &self.inner().cfg.sweep_model {
+                x.sweeper.clone_from(r);
+            }
             if let Some(r) = &self.inner().cfg.reader_model {
                 x.reader.clone_from(r);
             }
@@ -595,6 +600,7 @@ impl EngineHandle {
             provider_id: h.id().to_string(),
             display_name: h.display_name().to_string(),
             model: s.provider.default_model.clone().unwrap_or_default(),
+            sweeper: spec.sweeper().to_string(),
             reader: spec.reader().to_string(),
             parallel: if spec.auth_kind == Some(sr_providers::registry::AuthKind::NoneLocal) {
                 PARALLEL_LOCAL

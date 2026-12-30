@@ -20,7 +20,8 @@
       "base_url_by_model": {},
       "default_model": "claude-sonnet-4-6",
       "utility_model": "claude-haiku-4-5-20251001",
-      "reader_model": "claude-haiku-5-5",
+      "sweep_model": "claude-haiku-5-5",
+      "reader_model": "claude-sonnet-5-6",
       "discovery": "registry",
       "validation": "models",
       "key_optional": false,
@@ -498,7 +499,8 @@
       "base_url_by_model": {},
       "default_model": "claude-sonnet-5-5",
       "utility_model": "claude-haiku-4-5-20251001",
-      "reader_model": "claude-haiku-5-5",
+      "sweep_model": "claude-haiku-5-5",
+      "reader_model": "claude-sonnet-5-6",
       "models": [
         {
           "id": "claude-fable-5-1",

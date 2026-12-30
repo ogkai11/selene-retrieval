@@ -313,7 +313,9 @@ impl Default for Limits {
 pub struct ScoutConfig {
     /// Plans, decides, writes. Empty = the provider's default.
     pub lead_model: String,
-    /// Sweeps and reads. Empty = the lead model.
+    /// Grades the map. Empty = the lead model.
+    pub sweep_model: String,
+    /// Reads selected passages. Empty = the lead model.
     pub reader_model: String,
     /// Audit purpose of the lead's calls ([`Purpose::Answer`] or [`Purpose::Enhance`]).
     pub purpose: Purpose,
@@ -333,6 +335,7 @@ impl Default for ScoutConfig {
     fn default() -> Self {
         Self {
             lead_model: String::new(),
+            sweep_model: String::new(),
             reader_model: String::new(),
             purpose: Purpose::Answer,
             wide: true,
@@ -370,6 +373,7 @@ const PLAN_PASSAGES: usize = 8;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
     Lead,
+    Sweeper,
     Reader,
 }
 
@@ -379,7 +383,8 @@ struct Desk<'a> {
     cancel: &'a CancellationToken,
     started: Instant,
     spent: Mutex<Spent>,
-    /// The provider refused the reader model: the lead model reads.
+    /// Refusal is local to one role.
+    no_sweeper: AtomicBool,
     no_reader: AtomicBool,
 }
 
@@ -418,12 +423,14 @@ impl Desk<'_> {
             if self.cancel.is_cancelled() {
                 return Err(Error::new(ErrorCode::Cancelled));
             }
-            let reader = who == Who::Reader
-                && !self.cfg.reader_model.is_empty()
-                && !self.no_reader.load(Ordering::Acquire);
+            let (model, refused) = match who {
+                Who::Sweeper => (&self.cfg.sweep_model, &self.no_sweeper),
+                Who::Reader | Who::Lead => (&self.cfg.reader_model, &self.no_reader),
+            };
+            let reader = who != Who::Lead && !model.is_empty() && !refused.load(Ordering::Acquire);
             let req = ChatRequest {
                 model: if reader {
-                    self.cfg.reader_model.clone()
+                    model.clone()
                 } else {
                     self.cfg.lead_model.clone()
                 },
@@ -476,8 +483,8 @@ impl Desk<'_> {
                 }
                 // An older CLI or account may not know the fast model: read with the user's own.
                 Err(e) if reader && e.code == ErrorCode::ProviderRequest => {
-                    if !self.no_reader.swap(true, Ordering::AcqRel) {
-                        tracing::info!(target: "sr_core::scout", model = %self.cfg.reader_model, "reader model refused; reading with the lead model");
+                    if !refused.swap(true, Ordering::AcqRel) {
+                        tracing::info!(target: "sr_core::scout", model = %model, "reader model refused; reading with the lead model");
                     }
                 }
                 Err(e) => return Err(e),
@@ -555,6 +562,7 @@ pub async fn survey(
         cancel,
         started: Instant::now(),
         spent: Mutex::new(Spent::default()),
+        no_sweeper: AtomicBool::new(false),
         no_reader: AtomicBool::new(false),
     };
     let work = Work::start(&desk, req, lib, progress);
@@ -879,7 +887,7 @@ impl<'a> Work<'a> {
                     match self
                         .desk
                         .ask(Ask {
-                            who: Who::Reader,
+                            who: Who::Sweeper,
                             purpose: Purpose::Survey,
                             system: protocol::SWEEP,
                             user: user.clone(),

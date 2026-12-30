@@ -188,6 +188,8 @@ pub struct EngineConfig {
     /// M5-E (R-UX36): tokens the cross-encoder reads per pair (`None` = [`rerank::RERANK_MAX_TOKENS`]);
     /// the eval bench measures the speed / quality trade-off with it.
     pub rerank_max_tokens: Option<usize>,
+    /// Optional benchmark override for the map grader alone.
+    pub sweep_model: Option<String>,
     /// The survey's reading model (`None` = the provider table's; the eval bench compares models).
     pub reader_model: Option<String>,
 }
@@ -238,6 +240,7 @@ impl EngineConfig {
             llm: None,
             policy: None,
             rerank_max_tokens: None,
+            sweep_model: None,
             reader_model: None,
         }
     }

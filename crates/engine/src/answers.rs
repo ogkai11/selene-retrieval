@@ -485,6 +485,7 @@ impl EngineHandle {
             .clamp(1, 5);
         ScoutConfig {
             lead_model: slot.model.clone(),
+            sweep_model: slot.sweeper.clone(),
             reader_model: slot.reader.clone(),
             purpose,
             wide,

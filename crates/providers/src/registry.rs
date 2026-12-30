@@ -86,7 +86,10 @@ pub struct ProviderSpec {
     pub base_url_by_model: std::collections::BTreeMap<String, String>,
     pub default_model: Option<String>,
     pub utility_model: Option<String>,
-    /// The fast model that reads many files in parallel (Amendment 19); see [`Self::reader`].
+    /// Optional separate grader for the survey map.
+    #[serde(default)]
+    pub sweep_model: Option<String>,
+    /// The model that reads many files in parallel (Amendment 19); see [`Self::reader`].
     #[serde(default)]
     pub reader_model: Option<String>,
     /// The model picker's list, in Selene's order (the CLI sign-in rows: Selene's Claude Code /
@@ -104,6 +107,10 @@ pub struct ProviderSpec {
 }
 
 impl ProviderSpec {
+    pub fn sweeper(&self) -> &str {
+        self.sweep_model.as_deref().unwrap_or_else(|| self.reader())
+    }
+
     /// The model for reading files in parallel: the row's reader, else its utility model, else
     /// empty (= the model the user chose).
     pub fn reader(&self) -> &str {
@@ -349,6 +356,17 @@ mod tests {
             (g.enabled, g.auth_kind, g.disabled_reason.as_deref()),
             (false, Some(AuthKind::ApiKey), Some("not_allowed_by_vendor"))
         );
+    }
+
+    #[test]
+    fn survey_roles() {
+        for id in ["anthropic", "claudecode"] {
+            let p = manifest().get(id).unwrap();
+            assert_eq!(p.sweeper(), "claude-haiku-5-5");
+            assert_eq!(p.reader(), "claude-sonnet-5-6");
+        }
+        let p = manifest().get("codex").unwrap();
+        assert_eq!(p.sweeper(), p.reader());
     }
 
     #[test]

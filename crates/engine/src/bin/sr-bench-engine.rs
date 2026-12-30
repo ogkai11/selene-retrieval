@@ -14,7 +14,7 @@
 //!                 [--rerank-mode replace|rrf:<weight>] [--rerank-skip-lookups on|off]
 //!                 [--rerank-max-tokens <n>] [--first-stage search|answer]
 //!                 [--file-types documents|code|documents_and_code|all_text]
-//!                 [--ask prompt|answer|quick --provider <id> [--lead <model>] [--reader <model>]]
+//!                 [--ask prompt|answer|quick --provider <id> [--lead <model>] [--sweeper <model>] [--reader <model>]]
 //! ```
 //! `--ask` (Amendment 19, `eval/coverage`) sends each stdin line `{"id","prompt"}` to a real
 //! provider instead of ranking: `prompt` = the Prompt Enhancer, `answer` = a thorough answer,
@@ -76,6 +76,7 @@ struct Args {
     ask: Option<String>,
     provider: Option<String>,
     lead: Option<String>,
+    sweeper: Option<String>,
     reader: Option<String>,
 }
 
@@ -165,6 +166,7 @@ fn parse() -> Result<Args, String> {
             }
             "--provider" => a.provider = Some(val()?),
             "--lead" => a.lead = Some(val()?),
+            "--sweeper" => a.sweeper = Some(val()?),
             "--reader" => a.reader = Some(val()?),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -466,6 +468,7 @@ async fn run(a: Args) -> Result<(), String> {
     cfg.rerank_max_tokens = a.rerank_max_tokens;
     // Never the user's own keychain entries.
     cfg.secrets = Some(Arc::new(sr_providers::MemorySecretStore::new()));
+    cfg.sweep_model = a.sweeper.clone();
     cfg.reader_model = a.reader.clone();
     let engine = Engine::start(cfg)
         .await
