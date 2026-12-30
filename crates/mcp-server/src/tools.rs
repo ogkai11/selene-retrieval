@@ -19,7 +19,8 @@
 //!   on (U17). Result: `text` with `[n]` citations, `folders[]`, `sources[]` (one entry per cited
 //!   source in order of first citation, with its original `n` and the **cited** lines:
 //!   `line_start`/`line_end`, or `lines: ["a-b", …]` for several ranges), `missing[]` (what was
-//!   looked for and not found), `coverage` (one line, counted by the engine), or
+//!   looked for and not found), unread locations in `not_read[]` (including the subset without
+//!   a reliable list grade in `unassessed[]`), `coverage` (one line, counted by the engine), or
 //!   `no_good_match` / `no_folders`. A thorough answer cites hundreds of places, so its
 //!   `sources[]` has one entry per file: `path` and `lines: {"n": "a-b", …}`.
 //! * `notes[]` on both: what the index can't see right now (a paused folder, files still
@@ -584,6 +585,9 @@ pub fn answer_structured(
         if !c.not_read.is_empty() {
             m.insert("not_read".into(), json!(c.not_read));
         }
+        if !c.unassessed.is_empty() {
+            m.insert("unassessed".into(), json!(c.unassessed));
+        }
     }
     if !a.notes.is_empty() || debug {
         m.insert("notes".into(), json!(a.notes));
@@ -663,10 +667,23 @@ pub fn answer_text(
     }
     if let Some(c) = &a.coverage {
         t.push_str(&format!("\n\n{}", coverage_line(c)));
-        if !c.not_read.is_empty() {
+        let gaps: std::collections::HashSet<_> = c.unassessed.iter().collect();
+        let unread: Vec<_> = c
+            .not_read
+            .iter()
+            .filter(|name| !gaps.contains(name))
+            .map(String::as_str)
+            .collect();
+        if !unread.is_empty() {
             t.push_str(&format!(
                 " Not read, although it may matter: {}.",
-                c.not_read.join(", ")
+                unread.join(", ")
+            ));
+        }
+        if !c.unassessed.is_empty() {
+            t.push_str(&format!(
+                " The file list review could not assess these unread locations: {}.",
+                c.unassessed.join(", ")
             ));
         }
     }
@@ -1167,14 +1184,19 @@ mod tests {
         );
         let many: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
         a.coverage.as_mut().unwrap().not_read = many.clone();
+        a.coverage.as_mut().unwrap().unassessed = vec!["f39".into()];
         a.facts_only = true;
         a.input_tokens = 42;
         let v = answer_structured(&a, SourcesMode::NoSources, false);
         assert_eq!(v["not_read"], json!(many));
+        assert_eq!(v["unassessed"], json!(["f39"]));
+        let text = answer_text(&a, "q", SourcesMode::NoSources);
+        assert_eq!(text.matches("f39").count(), 1);
+        assert!(text.contains("could not assess these unread locations: f39."));
         assert_eq!(v["input_tokens"], 42);
         assert!(v.get("sources").is_none());
         let plain = answer_structured(&d1(), SourcesMode::Cited, false);
-        for k in ["missing", "coverage", "not_read", "notes"] {
+        for k in ["missing", "coverage", "not_read", "unassessed", "notes"] {
             assert!(plain.get(k).is_none(), "{k}");
         }
         assert_eq!(with_notes(json!({"hits": []}), &[]), json!({"hits": []}));

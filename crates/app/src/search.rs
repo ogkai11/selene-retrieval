@@ -196,6 +196,9 @@ pub struct CoverageView {
     pub facts: u32,
     /// Files or passages that may matter and were not read.
     pub not_read: Vec<String>,
+    /// Unread locations whose relevance the file list review could not establish.
+    #[serde(default)]
+    pub unassessed: Vec<String>,
 }
 
 fn list_of<T: serde::de::DeserializeOwned>(v: &Value, key: &str) -> Vec<T> {
@@ -625,7 +628,8 @@ mod tests {
             "places": [{"path": "/w/src/a.rs", "rel_path": "src/a.rs", "folder_name": "w",
                 "line_start": 3, "line_end": 9, "text": "Paused is checked here.", "essential": true}],
             "coverage": {"files_in_scope": 503, "files_considered": 503, "files_read": 41,
-                "files_read_in_part": 1, "not_read": [], "searches": 9, "rounds": 1, "facts": 77,
+                "files_read_in_part": 1, "not_read": ["b.rs"], "unassessed": ["b.rs"],
+                "searches": 9, "rounds": 1, "facts": 77,
                 "facts_refused": 2, "index_notes": []},
             "notes": ["w is paused"], "spent": {"calls": 9}, "provider": "p", "model": null});
         rpc.reply(Ok(reply.clone()));
@@ -634,6 +638,7 @@ mod tests {
             .unwrap();
         assert_eq!(e.places[0].file_name, "a.rs");
         assert_eq!(e.coverage.files_read_in_part, 1);
+        assert_eq!(e.coverage.unassessed, ["b.rs"]);
         assert_eq!((e.coverage.files_considered, e.coverage.facts), (503, 77));
         assert_eq!(
             (e.questions[0].options.len(), e.missing.len(), e.notes.len()),

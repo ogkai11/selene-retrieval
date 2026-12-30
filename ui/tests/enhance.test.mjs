@@ -304,12 +304,22 @@ test("update: an error keeps the version; a forgotten prompt offers [Improve pro
 test("a failed file list review does not look like a permission issue", async () => {
   const a = await app({
     handlers: {
-      enhance_prompt: enhanced({ coverage: { ...COVERAGE, files_considered: 0, not_read: ["src/a.rs:3-7"] } }),
+      enhance_prompt: enhanced({
+        coverage: {
+          ...COVERAGE,
+          files_considered: 0,
+          not_read: ["src/a.rs:3-7", "src/a.rs:15-19", "src/b.rs:1-3", "src/b.rs:10-17"],
+          unassessed: ["src/b.rs:1-3", "src/b.rs:10-17"],
+        },
+      }),
     },
   });
   await improve(a);
   assert.ok(main(a).includes("Looked at 0 of 503 files, read 41 (32 in part)"));
-  assert.ok(main(a).includes("Not read: 1 item"));
+  assert.ok(main(a).includes("Potentially relevant passages left unread in 1 file"));
+  assert.ok(main(a).includes("File list review incomplete for 1 file"));
+  assert.equal(main(a).split("src/b.rs:10-17").length, 2);
+  assert.ok(main(a).includes("src/a.rs:15-19"));
   assert.ok(!main(a).includes("Allow a full look"));
 });
 
@@ -320,7 +330,7 @@ test("result: missing, coverage, notes and places are all there, and accessible"
   assert.equal(missing.closest("details"), null, "never folded away");
   assert.ok(main(a).includes("Looked for: banner, notice"));
   assert.ok(main(a).includes("Looked at all 503 files, read 41 (32 in part), checked 77 facts."));
-  assert.ok(main(a).includes("Not read: 1 file"));
+  assert.ok(main(a).includes("Potentially relevant passages left unread in 1 file"));
   assert.ok(main(a).includes("“Backup drive” can't be reached"));
   const places = a.one("Places in your files (3 in 2 files)", "summary").parentElement;
   assert.deepEqual([...places.querySelectorAll("h3")].map((h) => h.textContent), ["status.rs", "README.md"], "essential first");

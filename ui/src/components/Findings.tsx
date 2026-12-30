@@ -53,6 +53,26 @@ function InfoLine({ icon: Icon, children }: { icon: typeof Info; children: React
   );
 }
 
+function UnreadFiles({ locations, unassessed = false }: { locations: string[]; unassessed?: boolean }) {
+  if (!locations.length) return null;
+  const files = new Set(locations.map((name) => name.replace(/:\d+-\d+$/, "")));
+  const label = unassessed
+    ? "File list review incomplete for " + count(files.size, "file")
+    : "Potentially relevant passages left unread in " + count(files.size, "file");
+  return (
+    <details className="text-xs text-muted-foreground">
+      <summary className="cursor-pointer select-none">{label}</summary>
+      <ul className="mt-1 list-disc space-y-0.5 pl-5">
+        {locations.map((f, i) => (
+          <li key={i} className="break-all">
+            {f}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** The quiet line of trust, what wasn't read, and the notes. */
 export function Coverage({
   coverage,
@@ -68,8 +88,9 @@ export function Coverage({
 }) {
   // A failed list review can also have zero files considered.
   const narrow = notes.some((n) => n.startsWith(NARROW_NOTE_START));
-  const unread = coverage?.not_read ?? [];
-  const unit = unread.some((name) => /:\d+-\d+$/.test(name)) ? "item" : "file";
+  const unassessed = coverage?.unassessed ?? [];
+  const gaps = new Set(unassessed);
+  const unread = (coverage?.not_read ?? []).filter((name) => !gaps.has(name));
   // The line and its button already say what the service's own note says.
   const shown = coverage && narrow ? notes.filter((n) => !n.startsWith(NARROW_NOTE_START)) : notes;
   if (!coverage && shown.length === 0) return null;
@@ -85,18 +106,8 @@ export function Coverage({
           )}
         </div>
       )}
-      {unread.length > 0 && (
-        <details className="text-xs text-muted-foreground">
-          <summary className="cursor-pointer select-none">Not read: {count(unread.length, unit)} that may matter</summary>
-          <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            {unread.map((f, i) => (
-              <li key={i} className="break-all">
-                {f}
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+      <UnreadFiles locations={unread} />
+      <UnreadFiles locations={unassessed} unassessed />
       {shown.map((n, i) => (
         <InfoLine key={i} icon={Info}>
           {n}

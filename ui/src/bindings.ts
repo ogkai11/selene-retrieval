@@ -535,6 +535,8 @@ export type CoverageView = {
 	facts: number,
 	/**  Files or passages that may matter and were not read. */
 	not_read: string[],
+	/**  Unread locations whose relevance the file list review could not establish. */
+	unassessed?: string[],
 };
 
 /**  Whether to show [Create a folder for me], and which folder it already is. */
