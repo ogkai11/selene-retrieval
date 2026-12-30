@@ -49,6 +49,6 @@ These protections are always on. The user does not need to set anything.
 - **Programs running as the same Windows user.** They can read the same files and can connect to the background service like an AI app does. Selene Retrieval does not protect against malware already running as you.
 - **The unsigned beta installer.** Releases are not code-signed yet. Windows SmartScreen warns about them. Download only from this repository's Releases page and check the SHA-256 hash.
 - **What an AI app does with text it receives.** Text returned to an AI app becomes part of that app's conversation, and the app may send it to its own AI service.
-- **Online providers the user turns on.** Text the user allows to be sent to an AI provider is handled under that provider's terms. "Claude (sign in)" and "Codex (sign in)" run the vendors' own command-line tools.
+- **Online providers the user turns on.** Text the user allows to be sent to an AI provider is handled under that provider's terms. Each purpose needs its own consent. Thorough answers and prompts have one of their own, because they send the list of files and the full text of the files that matter; files that usually hold secrets are never part of either, since they are not indexed. "Claude (sign in)" and "Codex (sign in)" run the vendors' own command-line tools.
 
 Reports about these limits are still welcome if you find a way to make them safer without making the app harder to use.

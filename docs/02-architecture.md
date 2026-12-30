@@ -32,7 +32,7 @@ Your five crates (`core`, `providers`, `sync`, `mcp-server`, `app`) are kept wit
 | `common` (`sr-common`) | lib | Config schema (`Settings`, `FolderSettings`), `ErrorCode`/`Error`/`UserMessage`, `EngineEvent`/`EngineStatus` + `Seq`, IDs, API DTOs, the **daemon protocol** (handshake, app-RPC envelopes), the extract-worker protocol, `sandbox` (path keys, rel-path validation, dangerous roots, SecretFilter) | Holds the **one** schema, **one** error model and **one** event type set. Small: no tokio-heavy or storage dependencies. |
 | `catalog` (`sr-catalog`) | lib | rusqlite writer and read pool, migrations, repositories, outbox, jobs and claim SQL, approvals, clients, consent and audit | Source of truth. Used by both sync and core; tests run without compiling LanceDB. |
 | `providers` (`sr-providers`) | lib | `LlmProvider`, `EmbeddingProvider`, `Reranker` traits; `Resilient<P>`; fastembed local; OpenAI-compatible, Gemini and Ollama embed; genai LLM; keyring `SecretStore`; model downloader | **One** provider interface. |
-| `core` (`sr-core`) | lib | `ingest` (extract client supervising `sr-extract` workers; chunk; EmbedBatcher), `index` (lance, tantivy, IndexWriter, outbox apply, replay, purge), `query` (dense, bm25, rrf, rerank, mmr, hydrate), `answer`, `enhance`, `iterate`, `files` (read_file, grep, tree, path search) | Your "core". Ingest, index and query are modules, not crates: they share LanceDB types, and splitting them would not cut build time. |
+| `core` (`sr-core`) | lib | `ingest` (extract client supervising `sr-extract` workers; chunk; EmbedBatcher), `index` (lance, tantivy, IndexWriter, outbox apply, replay, purge), `query` (dense, bm25, rrf, rerank, mmr, hydrate), `answer`, `scout` (the survey, docs/09), `files` (read_file, grep, tree, path search) | Your "core". Ingest, index and query are modules, not crates: they share LanceDB types, and splitting them would not cut build time. |
 | `sync` (`sr-sync`) | lib | walker, reconciler, watcher, policy (`FolderBehavior`), scheduler, claim loop, `trait JobExecutor` | Depends on catalog only; engine wires core's executor in. |
 | `engine` (`sr-engine`) | lib | Composition root: `Engine::start` (lock → migrate → epoch → open stores → replay → re-validate roots → reconcile → watchers → ready), `EngineHandle`, event bus, pipe server, app-RPC service | One composition root. |
 | `mcp-server` (`sr-mcp-server`) | lib + **bin `sr-daemon`** | rmcp tools, resources and prompts over `EngineHandle`; MCP over the pipe (async-rw); opt-in streamable HTTP with a bearer layer; hidden `sr-daemon admin …` CLI | Your "mcp-server": the MCP server *is* the daemon. |
@@ -112,7 +112,7 @@ Handshake: `{proto: u16, build: semver, kind: mcp|app, client_id}`. The daemon a
      └─ tantivy BM25 per collection (CodeTokenizer, path boost)
      → RRF(k) → drop stale chunk_ids (not in current file version) → [rerank top 50] → [MMR] → min_score
      → hydrate text + lines from catalog → hits {path, line range, snippet, scores{rrf, dense, bm25, rerank}}
-     → optional: answer (search 3× its passage budget, pick file by file, docs/08; structured JSON; bounded read_file loop in scope) | iterate (≤2 rounds) | enhance_prompt (the app's Enhance page through app-RPC, not an MCP tool)
+     → optional: answer (search 3× its passage budget, pick file by file, docs/08; structured JSON; bounded read_file loop in scope) | survey (docs/09: thorough answers, and the app's Enhance page through app-RPC, not an MCP tool)
 ```
 
 ## 2.4 Catalog schema (SQLite, source of truth)

@@ -1,0 +1,124 @@
+# 09. The survey: thorough answers and the Prompt Enhancer
+
+Status: Built 2026-12-30 (owner request of 2026-12-29). Decision record: Amendment 19 in [00-review-and-decisions.md](00-review-and-decisions.md).
+
+> Binding: Product Principles P1 (average-user simplicity, never weakening security) and P2 (standing check), see [product-principles.md](product-principles.md).
+
+## 1. The problem
+
+The owner's words: retrieval fails because "missed information goes unnoticed". A search returns the best few passages and is silent about the rest. The model that reads them can't know what it did not see, and neither can the user. Better ranking makes the gap smaller but never visible.
+
+Two features suffered most:
+
+- **Thorough answers** ("Deeper answers") searched again a few times for what the model asked for. The model can only ask for what it already suspects.
+- **The Prompt Enhancer** put a handful of passages into one request to the model. Its prompts named files, sometimes, and almost never the exact place.
+
+Research before the design (papers and products on agentic search, "lost in the middle", LLM relevance judging and systematic reviews) pointed the same way: long-context models are good at judging a *list*, small models are good at reading a *short text in full*, and filtering with a model alone loses recall. Systematic reviews in medicine have the same goal, find everything, and use the same steps: screen every title, read in full what may matter, read twice, report what was not found.
+
+## 2. How it works
+
+`sr_core::scout`; one request is one survey.
+
+| Step | Who | What |
+|---|---|---|
+| Map | code | Every indexed file is a line: path, lines, what is defined there (names, headings or opening words, from tree-sitter). A file over 20,000 characters has one line per part. |
+| Plan | the user's model | What has to be known (needs), searches in the words the files would use, literal names. |
+| Sweep | reader model, in parallel | Grades **every** line of the map: must, likely, maybe. |
+| Gather | code | The plan's searches and literal terms run over the whole index. What they find joins the sweep's list. **Neither route can veto the other.** |
+| Read | reader model, in parallel | Small piles, most wanted first. Each fact comes with 3 to 8 words copied from the file. |
+| Check | code | The words must stand in that file; the lines are corrected to where they stand. Otherwise the fact is dropped. |
+| Follow | code + readers | What a reader sees mentioned and defined elsewhere is looked up and queued at once: the second hop. |
+| Second look | reader model | A second reader goes over the parts that turned out to be essential, knowing what the first one found. |
+| Decide | the user's model | Sends the readers back for what is missing (at most twice), or writes the result, with questions and with what was **not found**. |
+| Places | code | The model names lists of places by fact number (`[[3, 8-12]]`); the engine writes out the exact paths, lines and one line of text each. `[[rest]]` becomes a compact list, file and lines only, of every checked fact the model did not name, so nothing the readers found is lost. |
+
+Readers don't wait for each other. There are no waves: when one reports, the next pile starts, and leads are looked up meanwhile.
+
+**No judgement in code.** Which files matter, what a fact is worth and when it is enough are the models' calls. The engine keeps the books: files looked at, read, read in part, not read, searches, facts, refused facts. The result shows these numbers, and names the files that may matter and were not read.
+
+**Going on from a result.** The facts, the plan and the result stay in memory for two hours. An answer to a question, a wish ("shorter", "also the tests") or the user's own edits continue from there; nothing that is known is read again.
+
+**What the index can't see** is part of the result: a paused folder, files still waiting, files that can't be read, and file types that are left out (`9 files of other types in … are not searchable: .abc (3), …`). The benchmark found this gap: an uninstall script mattered for two tasks and its type (`.nsh`) was not indexed. It is now, with about 30 other text formats, and what is still left out is said.
+
+### Models
+
+The user's model plans, decides and writes. The provider table may name a fast `reader_model` for the sweep and the reading (Claude: Haiku 5.5). If the provider refuses it, the user's model reads.
+
+### Consent
+
+The map and whole files are a new purpose, `survey`, with a consent of its own; no earlier consent covers it. Without it the plan's searches still run on this computer and the model writes from matching passages only, and the result says so.
+
+## 3. Reading: what finds the most
+
+Offline experiment on 3 of the benchmark's tasks: the same files, the same known places in them, only the reader changes. Haiku 5.5 at low effort unless noted.
+
+| Reader | Places found | Cost (3 tasks) |
+|---|---|---|
+| First prompt ("5 to 20 facts, be brief"), piles of 48,000 characters | 65 % | $0.14 |
+| First prompt, piles of 24,000 | 79 % | $0.19 |
+| New prompt ("one place, one entry, the minor ones too"), 48,000 | 85 % | $0.21 |
+| **New prompt, 24,000** | **88 %** | $0.26 |
+| New prompt, 48,000, medium effort | 88 % | $0.32 |
+| New prompt, 48,000, Sonnet 5.5 | 84 % | $2.14 |
+
+A second reader adds 4 to 5 points, a little more when it is told what the first one found (90 % → 95 %) than when it reads independently (→ 94 %).
+
+What the rounds of tuning changed, over whole surveys (places that at least two of three thorough models had named, no judge):
+
+| Version | Found |
+|---|---|
+| One reading pass, 1.2 M characters, piles of 48,000 (6 tasks) | 65 % |
+| New prompt, piles of 24,000 | 82 % |
+| Budget for everything anybody pointed to (2.4 M characters) | 85 % |
+| Second look at the essential parts | 91 % |
+
+## 4. Costs and memory
+
+- **Sign-in programs cost more than they had to.** Claude Code sent the whole prompt a second time to name the session, and wrote every prompt to a one-hour cache at twice the input price, which a one-shot call never reads. Both are switched off for our calls (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, `DISABLE_PROMPT_CACHING`): the same call costs half with Opus, a third with Haiku. It also means a file's text is sent once, to the model the user chose.
+- **One reader process takes about 250 MB** for the seconds it runs (16 at a time: 3.8 GB). The number of readers follows the memory that is free: a quarter of it, between 3 and 16.
+- **A used-up plan is said at once.** The rate limiter used to sit out a provider's `Retry-After` of up to ten minutes in silence. Now only indexing in the background waits that long; whoever waits for an answer is told after 20 seconds, with the time left.
+
+### The background service at rest
+
+Private memory of `sr-daemon.exe` on Windows (RTX graphics card, DirectML), the same 341 files, first with the bundled model, then with the large one (`snowflake-arctic-embed-l`):
+
+| State | Before | After |
+|---|---|---|
+| Just started | 709 MB, 2 extract workers | **27 MB**, none |
+| Large model, indexing done | 4,976 MB | **106 MB** |
+| Right after a search | 4,976 MB | 1,833 MB |
+| Idle | 4,976 MB, for good | **111 MB** |
+
+While files are being indexed DirectML still takes about 3 GB. The first search after a rest loads the large model again: 1.2 s, the bundled one 0.1 to 0.2 s. On a Mac a fresh start takes 38 MB instead of 349 MB; macOS keeps some freed memory with the process for a while.
+
+## 5. Results
+
+Method, tasks, judges and all numbers: [eval/coverage](../eval/coverage/README.md). Ten rough prompts over two repositories, written before anything was measured. Every place that any of nine runs named was graded blind by two models from other vendors, with a third for ties: 127 places are essential, 598 are needed. Run of 2026-12-30.
+
+| Arm | Essential places found | Needed places found | Of its places needed | Time | Cost |
+|---|---|---|---|---|---|
+| One AI agent (Claude Opus 5.5 with grep, glob, read) | 91 % | 43 % | 96 % | 77 s | $0.71 |
+| The same agent with five subagents | 94 % | 61 % | 80 % | 146 s | $2.53 |
+| **The survey's prompt**: places written out | **97 %** | **78 %** | 60 % | 141 s | $0.66 |
+| **All its checked facts**: what the prompt passes on since `[[rest]]` | **99 %** | **91 %** | 50 % | 141 s | $0.66 |
+| The old Prompt Enhancer's prompt | 0 % (names files only) | 0 % | – | 13 s | – |
+| One agent given the old enhancer's prompt | 90 % | 41 % | 90 % | 113 s | $0.91 |
+| One agent given the survey's prompt | 95 % | 60 % | 84 % | 252 s | $1.48 |
+
+What that means:
+
+- **Against one agent the survey misses 6.5 times fewer needed places** (95 % interval 4.4 to 10.0) at the same cost and twice the time; against five subagents 4.5 times fewer (3.2 to 6.7), in the same time at a quarter of the cost. Counting only the places written out with text it is 2.5 and 1.8 times fewer.
+- **It is dense.** An agent's context holds 0.4 needed places per 1,000 tokens after exploring by hand, 0.8 with subagents, and 4.6 with the survey's prompt.
+- **The old enhancer did not help.** An agent did no better with its prompt than with the rough one (−2 points, −8 to +4). With the survey's prompt it does better by 17 points (9 to 25): as complete as five subagents, for 58 % of their cost.
+- **Where it is worse.** Half of what it passes on is not strictly needed (an agent: 4 %), so its lists are for looking up, not for reading through. It takes twice as long as one agent and about 2.8 times the tokens, most of them of the cheap reader model. The agent that got the prompt still explored on its own and named fewer places than the prompt had given it. On essential places alone the lead over five subagents is within the noise.
+
+Limits of the measurement: **the engine was tuned on these same ten tasks** (§3; against places other models had named, before any judging), so on new tasks the lead may be smaller; a fair confirmation needs new ones. Ten tasks, two code repositories, one run per arm, models as judges (they agree on needed or not in 75 % of the places, on essential or not in 95 %). The row "all its checked facts" was scored against the finished gold and added nothing to it, which can only understate it.
+
+## 6. Limits
+
+- A survey takes one to three minutes. "Quick" answers and `context_search` stay as they were for everything small.
+- It works on the index, so a file the user has not indexed is not seen; its type is named, its content is not guessed.
+- Facts are checked word for word, but whether a fact *matters* is a model's opinion, and the written text is a model's text.
+- With a model on this computer (Ollama, vLLM) the survey is limited by time: slow readers cost coverage, which is reported, never the result.
+
+**P2 check.** Can an average user do this without documentation? One text field and one button, as before. The first time, one question asks whether the file list and whole files may be sent, in plain words. Questions come with short answers to click. Nothing has to be configured.

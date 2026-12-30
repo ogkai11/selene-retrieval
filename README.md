@@ -18,7 +18,7 @@ These clips search a copy of this repository. Some waits are shortened.
 
 ![The Search page. A question about the folder watcher is typed, and Search lists matching passages from the code. Ask then writes a short answer with numbered sources.](docs/media/search-ask.gif)
 
-**Prompt Enhancer.** Write a rough prompt and press **Improve prompt**. The app adds useful context from your folders.
+**Prompt Enhancer.** Write a rough prompt and press **Improve prompt**. The app looks at every file in your folders, reads the ones that matter, and writes the full prompt: what you want, how it works today, every place to change with file and line, and what it could not find. Answer its questions or say what to change, and it goes on from there.
 
 ![The Prompt Enhancer page. A one-line prompt becomes a detailed prompt that names the files it is about.](docs/media/prompt-enhancer.gif)
 
@@ -36,7 +36,8 @@ These clips search a copy of this repository. Some waits are shortened.
 - Reads text, Markdown, code, HTML, PDF, and Word, Excel and PowerPoint files (`.docx`, `.xlsx`, `.pptx`).
 - Keeps the index up to date: by default, new, changed and deleted files are picked up on their own while you work. You can also press **Check for changes now** on a folder in the app.
 - Works with no account and no API key. A small embedding model is bundled, and your graphics card is used when it can help.
-- Once you add an AI provider, writes short answers from your files with numbered citations, and the app's **Prompt Enhancer** page improves rough prompts. Both are off until then.
+- Once you add an AI provider, writes answers from your files with numbered citations, and the app's **Prompt Enhancer** page turns a rough prompt into a complete one. Both are off until then.
+- Says what it did not find, and what it could not see. A thorough answer or prompt lists how many files were looked at and read, and names what is missing.
 
 ## Install
 
@@ -123,7 +124,7 @@ These are the tools your AI app sees. Your AI app gets passages from search and 
 |---|---|---|
 | `context_search` | Finds the best matching passages by meaning and exact words, with file path and line range. | Always |
 | `list_folders` | Lists the folders you added, with their indexing status. | Always |
-| `context_answer` | Writes a short answer from your files with numbered citations, using your AI provider. | When an AI provider is added and **Let connected apps ask for answers written from your files** is on (it turns on when you add a provider) |
+| `context_answer` | Writes an answer from your files with numbered citations, using your AI provider. With `thorough` (the default when **Deeper answers** is on) it looks at every file, reads the ones that matter, and returns every place with file and lines, plus what does not exist. One call replaces dozens of searches and reads by the AI app; it takes one to three minutes. | When an AI provider is added and **Let connected apps ask for answers written from your files** is on (it turns on when you add a provider) |
 | `add_folder` | Asks you to add a folder. Nothing is added until you approve it in the app. | Only when you turn on **Let connected apps ask to add folders** in **Settings** → **Advanced** (off by default) |
 | `sync_folder` | Checks one folder (or all) for new, changed or deleted files now and updates the index. | Only when you turn on **Let connected apps check folders for changes** in **Settings** → **Advanced** (off by default) |
 
@@ -136,7 +137,7 @@ Folders are checked for changes on their own (unless a folder is set to check on
 **What can leave your PC, and when:**
 
 - **Model downloads you choose.** A larger or multilingual search model is downloaded from Hugging Face only after you press the button for it. Only pinned files are fetched, and each is checked against its SHA-256 hash.
-- **An online AI provider you add** (for example Claude, DeepSeek or OpenRouter). **Check and save** sends your key to the provider to check it. Before anything else is sent for a purpose, the app asks you. For answers, it sends your question and the matching parts of your files, never whole folders. For prompt improvement on the app's **Prompt Enhancer** page, it sends the prompt and short matching parts of your files. The provider's own privacy terms apply.
+- **An online AI provider you add** (for example Claude, DeepSeek or OpenRouter). **Check and save** sends your key to the provider to check it. Before anything else is sent for a purpose, the app asks you. For quick answers, it sends your question and the matching parts of your files. For thorough answers and on the app's **Prompt Enhancer** page, the app asks one more question first, because these send more: a list of your files (names, headings and what is defined in them) and the full text of the files that matter. If you don't allow that, only matching parts are sent, and the result says so. The provider's own privacy terms apply.
 - **"Claude (sign in)" and "Codex (sign in)"** run Anthropic's Claude Code CLI or OpenAI's Codex CLI on your PC, with their own sign-in. Text sent through them goes to that vendor. Selene Retrieval never reads or stores their sign-in tokens, and runs them with their tools turned off.
 - **Ollama and vLLM** run on your own PC by default (`localhost`).
 - **Setup and updates.** The installer may download WebView2 from Microsoft. The app checks for updates only when you press **Check for updates**; this beta has no update server yet, so get new versions from the Releases page.
@@ -224,7 +225,7 @@ Windows 10/11 x64 only. [CONTRIBUTING.md](CONTRIBUTING.md) lists the tools, the 
 
 ## Credits
 
-- Parts of the retrieval pipeline, the prompt enhancer and the provider list are ported from [Selene](https://github.com/tercumantanumut/selene) (MIT, Copyright (c) 2026 tercumantanumut), by the same author.
+- Parts of the retrieval pipeline and the provider list are ported from [Selene](https://github.com/tercumantanumut/selene) (MIT, Copyright (c) 2026 tercumantanumut), by the same author.
 - Built with [Tauri](https://tauri.app), [LanceDB](https://github.com/lancedb/lancedb), [Tantivy](https://github.com/quickwit-oss/tantivy), [ONNX Runtime](https://onnxruntime.ai) through [`ort`](https://github.com/pykeio/ort), [DirectML](https://github.com/microsoft/DirectML), [PDFium](https://pdfium.googlesource.com/pdfium/) through [`pdfium-render`](https://github.com/ajrcarey/pdfium-render), the [Rust MCP SDK (`rmcp`)](https://github.com/modelcontextprotocol/rust-sdk) and [React](https://react.dev).
 - The bundled search model is [BAAI/bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (MIT), in the quantized ONNX build [Qdrant/bge-small-en-v1.5-onnx-Q](https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q).
 - Claude, Codex, Cursor, VS Code and other product names are trademarks of their owners. Selene Retrieval is not affiliated with or endorsed by them.

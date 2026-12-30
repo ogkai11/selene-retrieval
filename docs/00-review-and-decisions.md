@@ -576,3 +576,22 @@ Owner decision: build the app on macOS. Asked to choose between a phased port wi
 | 18.5 | Distribution | A macOS build is distributed only after phase 3, and signed and notarized only once a Developer ID exists (R-UX54); until then it is ad-hoc signed for development. |
 
 **P2 check.** Can an average user do this without documentation? Windows users see no change. On macOS the target is the same: one `.dmg`, drag to Applications, the wizard. Until signing exists Gatekeeper blocks the first start (R-UX54); that is logged, not hidden.
+
+### Amendment 19: The survey, and a service that rests (owner, 2026-12-29)
+
+Owner request: bring the project "to 2027": save tokens and time and give more complete answers, because retrieval fails where "missed information goes unnoticed"; rebuild the Prompt Enhancer around results that can be built on and refined, with "no heuristics"; and fix the background service, which "uses too much RAM and sometimes opens multiple times on Windows". Design, experiments and results: [09-survey.md](09-survey.md).
+
+| # | Topic | Decision |
+|---|---|---|
+| 19.1 | The survey | Thorough answers ("Deeper answers", MCP `thorough`) and the Prompt Enhancer use one engine, `sr_core::scout`: a model looks at every indexed file on a map, readers read what matters in full, every fact is checked word for word against the file, and the result names what was not found and not read. It replaces the deeper rounds (`iterate`, removed). Quick answers and `context_search` are unchanged. |
+| 19.2 | No judgement in code | Relevance, sufficiency and wording are the models' decisions. Code counts, checks quotes, corrects line numbers, keeps the scope and the budgets, and writes out lists of places. The old enhancer's keyword, stop-word and symbol heuristics are gone with it. |
+| 19.3 | Neither route has a veto | What the sweep leaves out can still come in through a search, a literal term or a lead, and the other way round. Filtering by a model alone loses recall. |
+| 19.4 | Consent | New purpose `survey` (catalog migration V6): the list of files and the full text of the files that matter. Asked on its own, never covered by an earlier consent. Without it, matching passages only, and the result says so. |
+| 19.5 | Two models | The provider table may name a `reader_model` for the many small readings; the user's model plans, decides and writes. A refused reader model falls back to the user's model. |
+| 19.6 | Going on | A prompt being worked out is kept in memory for two hours, bound to the app that started it. Answers to questions, wishes and the user's own edits continue from the known facts. |
+| 19.7 | MCP surface | Still Amendment 16: no new tool. `context_answer` gets `thorough` and returns `missing`, `coverage`, `not_read` and `notes`; `context_search` gets `notes` when results may be out of date. `enhance_prompt` stays an app feature. |
+| 19.8 | What the index can't see is said | Paused and unreachable folders, waiting, unreadable and skipped files, and file types that are left out. 38 more text formats are indexed (`IGNORE_DEFAULTS_VERSION` 4 rescans every folder once). |
+| 19.9 | The service rests | The search model's sessions are loaded at first use and dropped when idle (documents after 60 s, queries after 3 min; the large model is back in about a second); extract workers start with the first file and stop when idle; Lance's caches are bounded. The service owns its data folder (`host.lock`) before it does anything else, and no launcher starts a second one while it is held. |
+| 19.10 | Waiting | Somebody who waits is told after 20 s that a plan or rate limit is used up; only background indexing waits it out. |
+
+**P2 check.** Can an average user do this without documentation? The Prompt Enhancer still is one field and one button. The first use asks one plain question (may the file list and whole files be sent). Questions have short answers to click, each result says in one line what was looked at, and nothing has to be set up. Open: a thorough result takes one to three minutes (R-UX55).
