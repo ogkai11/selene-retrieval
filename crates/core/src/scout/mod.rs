@@ -9,9 +9,9 @@
 //! ```text
 //! map        every indexed file, long ones in parts: path, lines, what is defined there
 //!            (`outline`, no model)
-//! plan  ┐    lead model: what has to be known (needs), where it may be called something else
-//! sweep ┘    map grader, in parallel: grades every line of the map  must / likely / maybe
-//! gather     the plan's searches and literal terms run over the whole index (no model);
+//! plan       lead model: what has to be known and which map it needs
+//! sweep  ┐   grade every path with outlines on demand, or start with every outline
+//! gather ┘   the plan's searches and literal terms run over the whole index (no model);
 //!            their passages join the swept ones: neither route can veto the other
 //! read       reader model, in parallel, small piles, most wanted first: facts, each with words
 //!            copied from the file. The engine finds those words in the file and drops the fact
@@ -894,7 +894,7 @@ impl<'a> Work<'a> {
         Ok(())
     }
 
-    async fn make_plan(&self, first: &[Found]) -> Result<Plan> {
+    async fn make_plan(&mut self, first: &[Found]) -> Result<Plan> {
         let mut user = block("request", self.req.text);
         user.push_str(&self.context);
         user.push_str(&block("folders", &self.overview()));
@@ -929,11 +929,14 @@ impl<'a> Work<'a> {
             }
             tracing::debug!(target: "sr_core::scout", attempt, "the plan was not readable");
         }
-        // The request itself is the one need: the survey still runs, only less directed.
+        // Never accept a partial list as though the planner had no more needs.
+        self.coverage.index_notes.push(
+            "The survey plan could not be used. The original request guided the search.".into(),
+        );
         Ok(Plan {
             progressive: false,
             intent: String::new(),
-            needs: vec![self.req.text.trim().chars().take(400).collect()],
+            needs: vec![self.req.text.trim().to_string()],
             searches: Vec::new(),
             exact: Vec::new(),
         })
@@ -1038,9 +1041,10 @@ impl<'a> Work<'a> {
         }
         let n = parts.len();
         let head = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             block("request", self.req.text),
             self.context,
+            block("intent", &self.plan.intent),
             block("needs", &numbered(&self.plan.needs))
         );
         let mut sweep = Sweep::default();
@@ -1211,6 +1215,7 @@ impl<'a> Work<'a> {
         let parallel = desk.cfg.parallel.max(1);
         let mut taken: HashSet<usize> = HashSet::new();
         let mut deferred = Vec::new();
+        let mut finishing = false;
         // Parts with essential facts, and how many: where a second look pays most.
         let mut essential: BTreeMap<usize, usize> = BTreeMap::new();
         let mut files: HashSet<FileId> = self.read.iter().map(|k| k.0).collect();
@@ -1245,6 +1250,9 @@ impl<'a> Work<'a> {
                 }
                 taken.extend(&pile);
                 let mut head = self.pile_head(&head, look_for, &pile);
+                if finishing {
+                    head.push_str("Final verification. Report evidence from these passages only. Return an empty leads array.\n");
+                }
                 if second {
                     head.push_str(&block("already_reported", &self.reported_in(&pile)));
                 }
@@ -1285,7 +1293,20 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 Some(step) = running.next(), if !running.is_empty() => step,
-                else => break,
+                else => {
+                    if finishing || deferred.is_empty() {
+                        break;
+                    }
+                    // All original selections have now had a chance to identify
+                    // these leads. Finish unresolved requests together exactly once.
+                    finishing = true;
+                    let fresh = self.new_leads(std::mem::take(&mut deferred));
+                    if fresh.is_empty() {
+                        // Direct requests may already have queued new passages.
+                        continue;
+                    }
+                    search_leads(lib, fresh).await
+                },
             };
             match step {
                 Step::Report(Report {
@@ -1309,24 +1330,15 @@ impl<'a> Work<'a> {
                             *essential.entry(i).or_default() += 1;
                         }
                     }
-                    // Readers may open necessary definitions one hop away.
-                    // Reports from those follow-ups and second looks are terminal.
-                    if second || pile.iter().all(|i| self.claimed[i].via_lead_only) {
-                        // A later first look may name the same lead. Give it priority
-                        // before recording any remaining suggestions as unverified.
+                    // Keep independent first looks ahead of follow-ups. Nothing
+                    // suggested in final verification can start another wave.
+                    if finishing || second || pile.iter().all(|i| self.claimed[i].via_lead_only) {
                         deferred.extend(leads);
                         continue;
                     }
                     let fresh = self.new_leads(leads);
                     if !fresh.is_empty() {
-                        running.push(Box::pin(async move {
-                            let mut found = Vec::with_capacity(fresh.len());
-                            for l in fresh {
-                                let hits = lib.search(&l.look_for, LEAD_HITS).await;
-                                found.push((l, hits));
-                            }
-                            Step::Found(found)
-                        }));
+                        running.push(Box::pin(search_leads(lib, fresh)));
                     }
                 }
                 Step::Report(Report {
@@ -1425,8 +1437,17 @@ impl<'a> Work<'a> {
         };
         let tier = self.claimed[&first].tier();
         let follow_up = self.claimed[&first].via_lead_only;
+        // A grader and search can each find a different part of one
+        // definition. Give the same reader both, even across priorities.
+        let files: HashSet<_> = open
+            .iter()
+            .filter(|&i| {
+                self.claimed[i].tier() == tier && self.claimed[i].via_lead_only == follow_up
+            })
+            .map(|&i| self.map[i].card)
+            .collect();
         open.retain(|i| {
-            self.claimed[i].tier() == tier && self.claimed[i].via_lead_only == follow_up
+            self.claimed[i].via_lead_only == follow_up && files.contains(&self.map[*i].card)
         });
         open.sort_by_key(|i| i.abs_diff(first));
         let (mut used, mut pile) = (0, Vec::new());
@@ -2065,6 +2086,18 @@ struct Report {
     second: bool,
     texts: HashMap<FileId, FileText>,
     found: Result<(Vec<Claim>, Vec<Lead>)>,
+}
+
+async fn search_leads(lib: &dyn Library, leads: Vec<Lead>) -> Step {
+    let found = stream::iter(leads)
+        .map(|lead| async move {
+            let hits = lib.search(&lead.look_for, LEAD_HITS).await;
+            (lead, hits)
+        })
+        .buffered(4)
+        .collect()
+        .await;
+    Step::Found(found)
 }
 
 /// One reader's report on its pile.

@@ -140,21 +140,26 @@ pub(super) enum Decision {
     },
 }
 
-fn strings(v: Option<&Value>, max: usize, max_chars: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for s in v.and_then(Value::as_array).into_iter().flatten() {
-        let Some(s) = s.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let s: String = s.chars().take(max_chars).collect();
-        if !out.contains(&s) {
-            out.push(s);
+/// An overlong request needs a retry. Accepting a clipped prefix would
+/// silently discard searches or send the reader to a different file.
+fn strings(v: Option<&Value>, max: usize, max_chars: usize) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Some(out);
+    };
+    let items = v.as_array()?;
+    if items.len() > max {
+        return None;
+    }
+    for s in items.iter().filter_map(Value::as_str).map(str::trim) {
+        if s.chars().count() > max_chars {
+            return None;
         }
-        if out.len() >= max {
-            break;
+        if !s.is_empty() && !out.iter().any(|item| item == s) {
+            out.push(s.to_string());
         }
     }
-    out
+    Some(out)
 }
 
 pub(super) fn parse_plan(text: &str) -> Option<Plan> {
@@ -167,9 +172,9 @@ pub(super) fn parse_plan(text: &str) -> Option<Plan> {
             .unwrap_or_default()
             .trim()
             .to_string(),
-        needs: strings(v.get("needs"), 12, 400),
-        searches: strings(v.get("searches"), 16, 300),
-        exact: strings(v.get("exact"), 16, 120),
+        needs: strings(v.get("needs"), 12, 400)?,
+        searches: strings(v.get("searches"), 16, 300)?,
+        exact: strings(v.get("exact"), 16, 120)?,
     };
     (!plan.needs.is_empty()).then_some(plan)
 }
@@ -372,9 +377,9 @@ pub(super) fn parse_decision(text: &str, answer: bool, may_ask: bool) -> Option<
     {
         let v = extract_json(m)?;
         let more = More {
-            searches: strings(v.get("searches"), 12, 300),
-            exact: strings(v.get("exact"), 12, 120),
-            files: strings(v.get("files"), 30, 400),
+            searches: strings(v.get("searches"), 12, 300)?,
+            exact: strings(v.get("exact"), 12, 120)?,
+            files: strings(v.get("files"), 30, 400)?,
             look_for: v
                 .get("look_for")
                 .and_then(Value::as_str)
@@ -555,6 +560,17 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_plan_is_never_accepted_as_a_complete_prefix() {
+        for plan in [
+            serde_json::json!({"needs": (1..=25).map(|n| format!("question {n}")).collect::<Vec<_>>()}),
+            serde_json::json!({"needs": ["one"], "exact": ["x".repeat(121)]}),
+            serde_json::json!({"needs": ["one"], "searches": "not a list"}),
+        ] {
+            assert!(parse_plan(&plan.to_string()).is_none());
+        }
+    }
+
+    #[test]
     fn plans_and_grades_parse_leniently() {
         let p = parse_plan("Sure:\n```json\n{\"intent\":\" x \",\"needs\":[\"a\",\"a\",\"\"],\"searches\":[\"s\"],\"exact\":[1,\"id\"]}\n```").unwrap();
         assert_eq!(
@@ -642,6 +658,8 @@ mod tests {
         ));
         // Not allowed any more, or an empty wish: no decision.
         assert_eq!(parse_decision(more, false, false), None);
+        let locations = serde_json::json!({"files": vec!["a"; 31]});
+        assert!(parse_decision(&format!("<more>{locations}</more>"), false, true).is_none());
         assert_eq!(
             parse_decision("<more>{\"searches\":[]}</more>", false, true),
             None

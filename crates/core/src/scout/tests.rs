@@ -814,21 +814,16 @@ async fn a_long_file_is_read_only_where_it_matters() {
         .into_iter()
         .map(|r| r.messages[1].content.clone())
         .collect();
-    // The graded part, the searched part, and later exactly the part the lead named by line.
-    assert_eq!(reads.len(), 3);
-    // Search does not wait for the grader, so either of the first two may finish first.
-    assert!(
-        reads[..2]
-            .iter()
-            .any(|r| r.contains("1|pub fn step_1()") && !r.contains("20|pub fn step_20()"))
-    );
-    assert!(
-        reads[..2]
-            .iter()
-            .any(|r| r.contains("20|pub fn step_20()") && !r.contains("step_60()"))
-    );
-    assert!(reads[2].contains("60|pub fn step_60()") && !reads[2].contains("step_1()"));
-    assert!(reads[2].contains("the last step"));
+    // Only the grader can nominate step 1. If the grader finishes before
+    // the first read, both independent selections can travel together.
+    assert!((2..=3).contains(&reads.len()));
+    let (last, earlier) = reads.split_last().unwrap();
+    let initial = earlier.join("\n");
+    assert_eq!(initial.matches("1|pub fn step_1()").count(), 1);
+    assert_eq!(initial.matches("20|pub fn step_20()").count(), 1);
+    assert!(!initial.contains("step_60()"));
+    assert!(last.contains("60|pub fn step_60()") && !last.contains("step_1()"));
+    assert!(last.contains("the last step"));
     assert_eq!(
         (out.coverage.files_read, out.coverage.files_read_in_part),
         (1, 1)
@@ -1140,11 +1135,14 @@ async fn a_grade_opens_the_locally_best_passage_even_outside_every_global_hit() 
 }
 
 #[tokio::test]
-async fn a_follow_up_cannot_start_a_recursive_survey_and_unresolved_places_stay_visible() {
+async fn final_verification_finishes_known_locations_without_recursive_reads() {
     let s = repo();
     let mut m = Models::new(&[]);
     m.read = Box::new(|pile| {
-        Ok(if pile.contains("path=\"src/status.rs\"") {
+        Ok(if pile.contains("path=\"docs/rules.md\"") {
+            assert!(pile.contains("Final verification"));
+            r#"{"facts":[],"leads":[{"look_for":"src/unrelated.rs:1","why":"do not recurse"}]}"#
+        } else if pile.contains("path=\"src/status.rs\"") {
             r#"{"facts":[],"leads":[{"look_for":"docs/rules.md:2","why":"other rule"}]}"#
         } else {
             r#"{"facts":[],"leads":[{"look_for":"src/status.rs:2","why":"the display"}]}"#
@@ -1154,10 +1152,10 @@ async fn a_follow_up_cannot_start_a_recursive_survey_and_unresolved_places_stay_
     let out = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
         .await
         .unwrap();
-    assert_eq!(m.requests(protocol::READ).len(), 2);
+    assert_eq!(m.requests(protocol::READ).len(), 3);
     assert_eq!(out.coverage.files_considered, 4);
-    assert_eq!(out.coverage.files_read, 2);
-    assert_eq!(out.coverage.not_read, ["docs/rules.md"]);
+    assert_eq!(out.coverage.files_read, 3);
+    assert_eq!(out.coverage.not_read, ["src/unrelated.rs"]);
 }
 
 /// One batch with 198 files and 3,851 reading units, matching the scale of the
@@ -1381,7 +1379,7 @@ async fn overlapping_indexed_ranges_are_delivered_once_without_unrelated_neighbo
     assert_eq!(spans, [(1, 3), (4, 6), (7, 8), (9, 10), (11, 12)]);
     let mut m = Models::new(&[]);
     m.plan = r#"{"needs":["no matching query"]}"#.into();
-    m.sweep = Box::new(|_| Ok(r#"{"must":["1:4-8","1:7-10"]}"#.into()));
+    m.sweep = Box::new(|_| Ok(r#"{"must":["1:4-8"],"maybe":["1:7-10"]}"#.into()));
     let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
         .await
         .unwrap();
@@ -1396,4 +1394,24 @@ async fn overlapping_indexed_ranges_are_delivered_once_without_unrelated_neighbo
     }
     assert!(out.coverage.not_read.is_empty());
     assert_eq!(out.coverage.files_read_in_part, 1);
+}
+
+#[tokio::test]
+async fn an_unusable_plan_is_retried_then_reported_with_the_whole_request() {
+    let mut m = Models::new(&[]);
+    m.plan = serde_json::json!({"needs": vec!["test"; 25]}).to_string();
+    let request = "abc".repeat(200);
+    let s = repo();
+    let out = run(&m, &cfg(), ask(&request, Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::PLAN).len(), 2);
+    assert_eq!(out.memory.plan.needs, [request]);
+    assert!(
+        out.coverage
+            .index_notes
+            .iter()
+            .any(|n| n.contains("plan could not be used"))
+    );
+    assert_eq!(m.requests(protocol::SWEEP).len(), 1);
 }
