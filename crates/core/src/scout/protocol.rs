@@ -333,7 +333,6 @@ pub(super) fn parse_decision(text: &str, answer: bool, may_ask: bool) -> Option<
     let missing = list::<Missing>(text, "missing")
         .into_iter()
         .filter(|m| !m.what.trim().is_empty())
-        .take(12)
         .collect();
     Some(Decision::Done {
         text: body,

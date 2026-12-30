@@ -5,8 +5,8 @@ Go through EVERY line. For each ask: could it hold something that is needed to d
 Grades:
 - must: almost certainly has to be read
 - likely: probably holds something needed
-- maybe: can't be ruled out from its line
-Leave out what clearly doesn't matter. Judge by meaning, not by shared words. When you hesitate between two grades, take the higher one: something missed here may never be found, include neighbouring passages when the relevant definition may continue there.
+- maybe: there is a plausible connection, even if the outline alone is ambiguous
+Leave out what clearly doesn't matter. Judge by meaning, not by shared words. When you hesitate between two grades, take the higher one. Include neighbouring passages when the relevant definition may continue there. Grade the specific passages that may matter, even when a file also contains unrelated work.
 
 Reply with one JSON object of line numbers and nothing else:
 {"must": [], "likely": [], "maybe": []}

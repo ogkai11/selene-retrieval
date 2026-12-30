@@ -8,4 +8,4 @@ Reply with one JSON object and nothing else:
  "searches": ["a search by meaning, in words the files themselves probably use"],
  "exact": ["an identifier, setting key, file name or phrase that would appear literally"]}
 
-4 to 9 needs, the most important first. 5 to 12 searches that differ from each other: other names for the same thing, the layer below, the layer above, the test, the document. Up to 12 exact terms; only terms you have a reason to expect. Write needs in the language of the request, searches in the language of the files.
+4 to 9 needs, the most important first. 5 to 12 searches that differ from each other: other names for the same thing, the layer below, the layer above, the test, the document. Up to 12 exact terms; choose distinctive identifiers and specific phrases you have reason to expect. Common words are better in a search by meaning. Write needs in the language of the request, searches in the language of the files.

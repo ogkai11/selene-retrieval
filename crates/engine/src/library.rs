@@ -18,14 +18,14 @@ use sr_catalog::repo::{files, folders, status};
 use sr_common::Result;
 use sr_common::error::Error;
 use sr_common::ids::{ContentHash, FileId, FolderId};
-use sr_core::scout::outline::parts;
+use sr_core::scout::outline::passages;
 use sr_core::scout::{Card, FileText, Found, Library, Part};
 
 use crate::EngineHandle;
 use crate::files::{join_rel, normalize_newlines};
 use crate::handle::SearchArgs;
 
-/// A hit and a grade both select complete, independently numbered passages.
+/// A map entry groups several independently searchable passages.
 /// Keep them small enough that several related definitions fit in a single read.
 const PART_CHARS: usize = 3_200;
 /// Longest outline kept per part; a crowded map shows less of it.
@@ -122,7 +122,10 @@ impl ScopeLibrary {
         let lines = self
             .over_texts(ids, move |id, pieces| {
                 let ext = exts.get(&id).map(|x| x.1.as_str()).unwrap_or_default();
-                (id, parts(ext, &rebuild(&pieces), PART_CHARS, OUTLINE_CHARS))
+                (
+                    id,
+                    passages(ext, &rebuild(&pieces), PART_CHARS, OUTLINE_CHARS),
+                )
             })
             .await?;
         let mut known = self.engine.inner().outlines.lock();

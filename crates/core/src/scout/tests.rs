@@ -940,3 +940,35 @@ async fn failed_map_and_missing_text_are_never_counted_as_success() {
     let next = run(&m, &cfg(), req, &s).await.unwrap();
     assert_eq!(next.coverage.not_read, out.coverage.not_read);
 }
+
+#[tokio::test]
+async fn a_search_selects_small_passages_and_a_grade_selects_the_whole_section() {
+    let long = (1..=80)
+        .map(|n| format!("fn step{n}() {{ do_work({n}); }}\n"))
+        .collect::<String>();
+    let mut s = shelf(&[("src/many.rs", &long)]);
+    let file = s.cards[0].file;
+    s.cards[0].parts = outline::passages("rs", &s.texts[&file], 3_200, 420);
+    assert!(s.cards[0].parts.len() > 3);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["step79()"],"searches":[],"exact":["step79()"]}"#.into();
+    let req = ask("step79()", Goal::Facts);
+    let out = run(&m, &cfg(), req, &s).await.unwrap();
+    let reads = m.requests(protocol::READ);
+    assert_eq!(reads.len(), 1);
+    assert!(reads[0].messages[1].content.contains("79|fn step79"));
+    assert!(!reads[0].messages[1].content.contains("1|fn step1()"));
+    assert_eq!(out.coverage.files_read_in_part, 1);
+    m.seen.lock().unwrap().clear();
+    m.sweep = Box::new(|_| Ok(r#"{"likely":[1]}"#.into()));
+    let out = run(&m, &cfg(), req, &s).await.unwrap();
+    assert_eq!(out.coverage.files_read_in_part, 0);
+    let sent = m
+        .requests(protocol::READ)
+        .iter()
+        .map(|r| r.messages[1].content.clone())
+        .collect::<String>();
+    for n in 1..=80 {
+        assert_eq!(sent.matches(&format!("{n}|fn step{n}()")).count(), 1);
+    }
+}

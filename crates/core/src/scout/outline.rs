@@ -33,6 +33,7 @@ pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -
                 last_line: *n,
                 chars: len,
                 outline: String::new(),
+                continuation: false,
             }),
         }
     }
@@ -64,6 +65,42 @@ pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -
                 .filter(|l| here(l.0))
                 .map(|l| l.1.as_str());
             p.outline = opening_words(start, max_outline);
+        }
+    }
+    out
+}
+
+/// Split each map entry into small, disjoint reading units without adding more
+/// lines to the map. A grade requests the whole entry, a search only the units
+/// touching its hit. Both use the same ids for deduplication and follow-ups.
+pub fn passages(ext: &str, file: &FileText, section: usize, summary: usize) -> Vec<Part> {
+    const PASSAGE: usize = 720;
+    let mut lines = file.lines.iter().peekable();
+    let mut out: Vec<Part> = Vec::new();
+    for group in parts(ext, file, section, summary) {
+        let mut first = true;
+        while let Some((n, line)) = lines.next_if(|(n, _)| *n <= group.last_line) {
+            let chars = line.chars().count() + 7;
+            if !first
+                && let Some(last) = out.last_mut()
+                && last.chars + chars <= PASSAGE
+            {
+                last.last_line = *n;
+                last.chars += chars;
+            } else {
+                out.push(Part {
+                    first_line: *n,
+                    last_line: *n,
+                    chars,
+                    outline: if first {
+                        group.outline.clone()
+                    } else {
+                        String::new()
+                    },
+                    continuation: !first,
+                });
+                first = false;
+            }
         }
     }
     out

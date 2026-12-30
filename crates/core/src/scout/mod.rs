@@ -10,7 +10,7 @@
 //! map        every indexed file, long ones in parts: path, lines, what is defined there
 //!            (`outline`, no model)
 //! plan  ┐    lead model: what has to be known (needs), where it may be called something else
-//! sweep ┘    map grader  , in parallel: grades every line of the map  must / likely / maybe
+//! sweep ┘    map grader, in parallel: grades every line of the map  must / likely / maybe
 //! gather     the plan's searches and literal terms run over the whole index (no model);
 //!            their passages join the swept ones: neither route can veto the other
 //! read       reader model, in parallel, small piles, most wanted first: facts, each with words
@@ -73,7 +73,7 @@ pub struct Card {
     pub parts: Vec<Part>,
 }
 
-/// A stretch of a file: one line of the map, and the least a reader is given.
+/// The smallest independently readable stretch of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     pub first_line: u32,
@@ -82,6 +82,8 @@ pub struct Part {
     pub chars: usize,
     /// What is defined there ([`outline::parts`]).
     pub outline: String,
+    /// The previous map entry also describes this stretch.
+    pub continuation: bool,
 }
 
 /// A file's indexed text by line (1-based numbers; blank stretches may be missing).
@@ -524,7 +526,11 @@ pub async fn survey(
     }
 }
 
-type Graded = (Vec<usize>, Option<[Vec<usize>; 3]>);
+struct MapBatch {
+    first: usize,
+    sections: Vec<std::ops::Range<usize>>,
+}
+type Graded = (MapBatch, Option<[Vec<usize>; 3]>);
 type Grader<'a> = BoxFuture<'a, Result<Graded>>;
 
 #[derive(Default)]
@@ -641,7 +647,16 @@ impl<'a> Work<'a> {
                     .collect();
                 (w.facts_text(), missing)
             } else {
-                (w.passages_text(), Vec::new())
+                let missing = w.plan.needs.iter().map(|need| Missing {
+                    what: format!("Unverified from matching passages alone — {need}"),
+                    looked_for: need.clone(),
+                }).collect();
+                (w.passages_text(), missing)
+            };
+            let text = if text.is_empty() {
+                "No evidence was found in the available passages.".to_string()
+            } else {
+                text
             };
             return Ok(w.finish(text, Vec::new(), missing));
         }
@@ -868,11 +883,17 @@ impl<'a> Work<'a> {
     /// only their own number and outline. Never drop the tail of a large map.
     fn sweep(&self) -> Sweep<'a> {
         let limits = self.desk.cfg.limits;
-        let per_line = (limits.outlines / self.map.len().max(1)).clamp(28, 420);
-        let mut parts: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut starts: Vec<_> = (0..self.map.len())
+            .filter(|&i| !self.part(i).continuation)
+            .collect();
+        let per_line = (limits.outlines / starts.len().max(1)).clamp(28, 420);
+        starts.push(self.map.len());
+        let mut parts: Vec<(String, MapBatch)> = Vec::new();
         let mut previous = None;
-        for (i, spot) in self.map.iter().enumerate() {
-            let p = self.part(i);
+        for (i, ends) in starts.windows(2).enumerate() {
+            let section = ends[0]..ends[1];
+            let spot = self.map[section.start];
+            let p = self.part(section.start);
             let outline: String = p.outline.chars().take(per_line).collect();
             let line = |path: &str| format!("{} {path} {outline}\n", i + 1);
             let name = self.name(spot.card);
@@ -884,9 +905,15 @@ impl<'a> Work<'a> {
             match parts.last_mut() {
                 Some((text, ids)) if text.len() + next.len() <= limits.sweep_part => {
                     text.push_str(&next);
-                    ids.push(i);
+                    ids.sections.push(section);
                 }
-                _ => parts.push((line(&name), vec![i])),
+                _ => parts.push((
+                    line(&name),
+                    MapBatch {
+                        first: i + 1,
+                        sections: vec![section],
+                    },
+                )),
             }
             previous = Some(spot.card);
         }
@@ -930,14 +957,16 @@ impl<'a> Work<'a> {
 
     fn apply_grades(&mut self, (ids, grades): Graded) {
         let Some(grades) = grades else {
-            self.not_read.extend(ids);
+            self.not_read.extend(ids.sections.into_iter().flatten());
             return;
         };
         for (grade, numbers) in (0u8..).zip(grades) {
             for n in numbers {
-                if n >= 1 && ids.contains(&(n - 1)) {
-                    let c = self.claimed.entry(n - 1).or_default();
-                    c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
+                if let Some(section) = n.checked_sub(ids.first).and_then(|k| ids.sections.get(k)) {
+                    for i in section.clone() {
+                        let c = self.claimed.entry(i).or_default();
+                        c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
+                    }
                 }
             }
         }
@@ -972,13 +1001,30 @@ impl<'a> Work<'a> {
     /// The plan's searches and literal terms, over the whole index.
     async fn gather(&mut self, searches: &[String], exact: &[String]) -> Result<()> {
         let lib = self.lib;
-        let runs: Vec<_> = searches
-            .iter()
-            .map(|q| lib.search(q, SEARCH_HITS))
-            .collect();
+        // Broad literal terms used to disappear altogether. Keep an independent
+        // ranked route for them across the entire scope, not the first N lines
+        // by path. The map still judges every section independently.
+        let mut queries = searches.to_vec();
+        if !exact.is_empty() {
+            let results = lib.exact(exact, EXACT_LINES + 1).await?;
+            self.coverage.searches += results.len();
+            for (term, found) in exact.iter().zip(results) {
+                if found.len() <= EXACT_LINES {
+                    self.note_found(&found);
+                } else {
+                    self.coverage.index_notes.push(format!(
+                        "“{term}” matched more than {EXACT_LINES} lines. Search ranked the matches instead of reading every occurrence."
+                    ));
+                    if !queries.contains(term) {
+                        queries.push(term.clone());
+                    }
+                }
+            }
+        }
+        let runs: Vec<_> = queries.iter().map(|q| lib.search(q, SEARCH_HITS)).collect();
         let results: Vec<Result<Vec<Found>>> = stream::iter(runs).buffered(4).collect().await;
         let mut ok = 0;
-        for (query, r) in searches.iter().zip(results) {
+        for (query, r) in queries.iter().zip(results) {
             match r {
                 Ok(found) => {
                     ok += 1;
@@ -990,15 +1036,6 @@ impl<'a> Work<'a> {
                     self.coverage
                         .index_notes
                         .push(format!("Search failed for “{query}”."));
-                }
-            }
-        }
-        if !exact.is_empty() {
-            for found in lib.exact(exact, EXACT_LINES).await? {
-                ok += 1;
-                // A term that is everywhere points nowhere.
-                if found.len() < EXACT_LINES {
-                    self.note_found(&found);
                 }
             }
         }
@@ -1048,7 +1085,18 @@ impl<'a> Work<'a> {
                 if second {
                     head.push_str(&block("already_reported", &self.reported_in(&pile)));
                 }
-                let pieces: Vec<Piece> = pile.iter().map(|i| self.piece(*i)).collect();
+                let mut pieces: Vec<Piece> = Vec::new();
+                for &i in &pile {
+                    let p = self.piece(i);
+                    if let Some(last) = pieces.last_mut()
+                        && last.file == p.file
+                        && last.lines.1.saturating_add(1) == p.lines.0
+                    {
+                        last.lines.1 = p.lines.1;
+                    } else {
+                        pieces.push(p);
+                    }
+                }
                 readers += 1;
                 running.push(Box::pin(async move {
                     let texts = lib.texts(pieces.iter().map(|p| p.file).collect()).await;
@@ -1095,7 +1143,20 @@ impl<'a> Work<'a> {
                             && twice
                             && !second
                         {
-                            *essential.entry(i).or_default() += 1;
+                            // Revisit the selected neighbourhood, including the continuation
+                            // of a definition, not just the unit containing the quote.
+                            let mut start = i;
+                            while self.part(start).continuation {
+                                start -= 1;
+                            }
+                            for j in start..self.map.len() {
+                                if j != start && !self.part(j).continuation {
+                                    break;
+                                }
+                                if pile.contains(&j) {
+                                    *essential.entry(j).or_default() += 1;
+                                }
+                            }
                         }
                     }
                     let fresh = self.new_leads(leads);
@@ -1121,20 +1182,30 @@ impl<'a> Work<'a> {
                         return Err(e);
                     }
                     tracing::warn!(target: "sr_core::scout", code = %e.code, parts = pile.len(), second, "a reader failed");
-                    if !second {
+                    if second {
+                        let names = pile.iter().map(|&i| self.part_name(i)).collect::<Vec<_>>();
+                        self.coverage
+                            .index_notes
+                            .push(format!("A second look failed for {}.", names.join(", ")));
+                    } else {
                         first_error.get_or_insert(e);
                     }
                 }
                 Step::Found(found) => {
                     for (lead, hits) in found {
                         match hits {
-                            Ok(hits) => self.follow(&lead, &hits),
+                            Ok(hits) => {
+                                self.coverage.searches += 1;
+                                self.follow(&lead, &hits);
+                            }
                             Err(e) if is_final(&e) => return Err(e),
                             Err(_) => {
                                 self.coverage
                                     .index_notes
                                     .push(format!("Lead search failed for “{}”.", lead.look_for));
-                                self.follow(&lead, &[]);
+                                if !self.find_parts(&lead.look_for).is_empty() {
+                                    self.follow(&lead, &[]);
+                                }
                             }
                         }
                     }
@@ -1149,7 +1220,7 @@ impl<'a> Work<'a> {
         }
         if twice {
             let failed: HashSet<_> = self.not_read.iter().map(|i| self.map[*i].card).collect();
-            self.coverage.files_considered -= failed.len();
+            self.coverage.files_considered = self.coverage.files_considered.saturating_sub(failed.len());
         }
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
@@ -1205,13 +1276,15 @@ impl<'a> Work<'a> {
         pile
     }
 
-    /// Keeps the leads nobody reported before, up to [`LEADS`].
+    /// A named location can be resolved directly, even after the search allowance.
     fn new_leads(&mut self, leads: Vec<Lead>) -> Vec<Lead> {
         let mut fresh = Vec::new();
         for l in leads {
             if !self.leads.iter().any(|x| x.look_for == l.look_for) {
                 self.leads.push(l.clone());
-                if self.leads.len() <= LEADS {
+                if l.look_for.contains(':') && !self.find_parts(&l.look_for).is_empty() {
+                    self.follow(&l, &[]);
+                } else if self.leads.len() <= LEADS {
                     fresh.push(l);
                 } else {
                     self.coverage
@@ -1225,13 +1298,15 @@ impl<'a> Work<'a> {
 
     /// The places a lead points to are wanted now, with the reader's reason.
     fn follow(&mut self, lead: &Lead, hits: &[Found]) {
-        self.coverage.searches += 1;
         self.note_found(hits);
         let mut at: BTreeSet<usize> = self.find_parts(&lead.look_for).into_iter().collect();
         for f in hits {
             if let Some(&card) = self.by_file.get(&f.file) {
                 at.extend(self.parts_at(card, Some((f.line_start, f.line_end))));
             }
+        }
+        if at.is_empty() {
+            self.coverage.index_notes.push(format!("No match for reader lead “{}” ({}).", lead.look_for, lead.why));
         }
         for i in at {
             let c = self.claimed.entry(i).or_default();
@@ -1286,7 +1361,7 @@ impl<'a> Work<'a> {
             why.push(look_for);
         }
         for w in pile.iter().flat_map(|i| &self.claimed[i].why) {
-            if why.len() < 12 && !why.contains(&w.as_str()) {
+            if !why.contains(&w.as_str()) {
                 why.push(w);
             }
         }
@@ -1344,8 +1419,14 @@ impl<'a> Work<'a> {
         if self.facts.iter().any(same) {
             return None;
         }
-        let part = (c.essential)
-            .then(|| pile.iter().copied().find(|i| i + 1 == c.file))
+        let part = c
+            .essential
+            .then(|| {
+                pile.iter().copied().find(|&i| {
+                    self.cards[self.map[i].card].file == card.file
+                        && (self.part(i).first_line..=self.part(i).last_line).contains(&a)
+                })
+            })
             .flatten();
         self.facts.push(Fact {
             n: 0,

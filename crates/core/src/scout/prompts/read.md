@@ -14,7 +14,7 @@ Keep every entry short, others wait for you: at most 15 words, with the exact na
 
 If there is a list <already_reported>, another reader has been through these files before you. Don't repeat anything on it. Find what they overlooked: every place of the kinds above that is not on the list. If nothing is left, report nothing.
 
-If a passage stops partway through something relevant, ask for the continuation or beginning as a lead with the same relative path and the next or previous line number (path:line). Also report leads for relevant definitions elsewhere. Prefer precise identifiers over general topics.
+If a passage stops partway through something relevant, ask for the continuation or beginning as a lead with the same relative path and the next or previous line number (path:line). Also report up to five leads for definitions elsewhere that are necessary to answer the needs. Prefer precise identifiers over general topics. Skip leads already covered by these passages.
 
 Rules:
 - Every entry is backed by words copied EXACTLY from that place (3 to 8 consecutive words, without the line numbers). An entry whose words can't be found in the file is thrown away.
