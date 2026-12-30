@@ -238,12 +238,13 @@ pub fn answer_definition() -> ToolDef {
         name: CONTEXT_ANSWER,
         title: "Answer from your files",
         description: "Get a cited answer from the user's indexed folders. Ask a question, or describe a task to learn everything \
-         one has to know and touch for it. A thorough answer looks at every file in the folders, reads the ones that matter in full, \
+         one has to know and touch for it. A thorough answer looks at every file in the folders, reads the selected passages in full, \
          and returns the facts with file path and line range plus what was looked for and not found. Use it before exploring by hand: \
-         one call replaces dozens of searches and reads. It runs on the user's AI provider and usually takes one to three minutes.",
+         one call replaces dozens of searches and reads. It runs on the user's AI provider.",
         schema: obj(
             json!({
                 "question": {"type": "string", "description": "The whole question or task, with everything vague resolved from the conversation. Several questions in one call are fine."},
+                "factsOnly": {"type": "boolean", "default": false, "description": "Run the thorough survey and return all checked facts grouped by path and line in text, skipping the written answer. Without survey consent, returns matching passages only."},
                 "thorough": {"type": "boolean", "description": "true: look at every file (best for tasks and 'find every place' questions). false: a quick answer from the best passages. Default: the user's setting."},
                 "folderIds": {"type": "array", "items": {"type": "string", "pattern": ULID}, "description": "Only use these folders (ids from list_folders)."},
                 "maxSources": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12, "description": "Quick answers only: the most passages to use."},
@@ -268,6 +269,8 @@ pub struct AnswerParams {
     pub max_sources: Option<u32>,
     #[serde(default)]
     pub thorough: Option<bool>,
+    #[serde(default)]
+    pub facts_only: bool,
     #[serde(default)]
     pub sources: SourcesMode,
     #[serde(default)]
@@ -304,6 +307,7 @@ impl AnswerParams {
             folder_ids: self.folder_ids,
             max_sources: self.max_sources.map(|n| n.min(30)),
             thorough: self.thorough,
+            facts_only: self.facts_only,
             client_id: Some(client_id.to_string()),
         })
     }
@@ -438,17 +442,6 @@ fn by_file<'a>(rows: &[AnswerRow<'a>]) -> Vec<FilePlaces<'a>> {
     out
 }
 
-/// Names shown of a list that could be long.
-const NAMES: usize = 30;
-
-fn first_names(names: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = names.iter().take(NAMES).cloned().collect();
-    if names.len() > NAMES {
-        out.push(format!("and {} more", names.len() - NAMES));
-    }
-    out
-}
-
 fn source_folder_key(s: &sr_engine::answers::SourceOut) -> String {
     s.folder_id.map(|f| f.to_string()).unwrap_or_default()
 }
@@ -518,7 +511,11 @@ pub fn answer_structured(
     debug: bool,
 ) -> Value {
     let mut m = Map::new();
-    if !a.text.is_empty() || debug {
+    if a.facts_only {
+        m.insert("input_tokens".into(), json!(a.input_tokens));
+        m.insert("output_tokens".into(), json!(a.output_tokens));
+    }
+    if !a.text.is_empty() || a.facts_only || debug {
         m.insert("text".into(), json!(a.text));
     }
     let rows = answer_rows(a, mode, debug);
@@ -585,7 +582,7 @@ pub fn answer_structured(
     if let Some(c) = &a.coverage {
         m.insert("coverage".into(), json!(coverage_line(c)));
         if !c.not_read.is_empty() {
-            m.insert("not_read".into(), json!(first_names(&c.not_read)));
+            m.insert("not_read".into(), json!(c.not_read));
         }
     }
     if !a.notes.is_empty() || debug {
@@ -669,7 +666,7 @@ pub fn answer_text(
         if !c.not_read.is_empty() {
             t.push_str(&format!(
                 " Not read, although it may matter: {}.",
-                first_names(&c.not_read).join(", ")
+                c.not_read.join(", ")
             ));
         }
     }
@@ -1169,7 +1166,13 @@ mod tests {
             7
         );
         let many: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
-        assert_eq!(first_names(&many).last().unwrap(), "and 10 more");
+        a.coverage.as_mut().unwrap().not_read = many.clone();
+        a.facts_only = true;
+        a.input_tokens = 42;
+        let v = answer_structured(&a, SourcesMode::NoSources, false);
+        assert_eq!(v["not_read"], json!(many));
+        assert_eq!(v["input_tokens"], 42);
+        assert!(v.get("sources").is_none());
         let plain = answer_structured(&d1(), SourcesMode::Cited, false);
         for k in ["missing", "coverage", "not_read", "notes"] {
             assert!(plain.get(k).is_none(), "{k}");
@@ -1306,6 +1309,12 @@ mod tests {
         assert_eq!(p.sources, SourcesMode::All);
         let p: AnswerParams = parse(args(json!({"question": "q", "thorough": true}))).unwrap();
         assert_eq!(p.validate("c").unwrap().thorough, Some(true));
+        let p: AnswerParams = parse(args(json!({"question": "q", "factsOnly": true}))).unwrap();
+        assert!(p.validate("c").unwrap().facts_only);
+        assert_eq!(
+            answer_definition().schema["properties"]["factsOnly"]["default"],
+            false
+        );
         // An unknown value is a bad argument (-32602 at the server).
         assert!(parse::<AnswerParams>(args(json!({"question": "q", "sources": "some"}))).is_err());
     }

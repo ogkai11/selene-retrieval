@@ -882,3 +882,61 @@ fn the_newest_context_is_kept() {
     assert!(c.contains("## Conversation\naaaaaaaEND"), "{c}");
     assert_eq!(context_text(&[], 10), "");
 }
+
+#[tokio::test]
+async fn facts_only_returns_every_checked_fact_and_uncovered_need_without_a_writer() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.read = Box::new(|_| {
+        Ok(r#"{"facts":[{"f":2,"l":"2","q":"paused_at = now()","t":"Pausing stamps the time.","n":[1]}]}"#.into())
+    });
+    let out = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert!(m.lead_calls().is_empty());
+    assert!(
+        s.asked
+            .lock()
+            .unwrap()
+            .contains(&"Which text says it?".into())
+    );
+    assert_eq!(
+        out.text,
+        "### src/pause.rs\n[1] :2-2 Pausing stamps the time.\n"
+    );
+    assert_eq!(out.missing.len(), 1);
+    assert!(out.missing[0].what.contains("Which text says it?"));
+    assert!(out.missing[0].looked_for.contains("paused_at"));
+    let narrow = ScoutConfig {
+        wide: false,
+        ..cfg()
+    };
+    let out = run(&m, &narrow, ask("paused", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert!(out.text.contains("paused_at = now()"));
+    assert!(!out.text.contains("Pausing stamps"));
+    assert_eq!(out.coverage.files_read, 0);
+}
+
+#[tokio::test]
+async fn failed_map_and_missing_text_are_never_counted_as_success() {
+    let mut s = repo();
+    let mut m = Models::new(&[DONE]);
+    m.sweep = Box::new(|_| Ok("broken".into()));
+    let out = run(&m, &cfg(), ask("paused", Goal::Prompt), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_considered, 0);
+    assert_eq!(out.coverage.not_read.len(), 3);
+    m.sweep = Box::new(|_| Ok(r#"{"maybe":[3]}"#.into()));
+    s.texts.remove(&s.cards[2].file);
+    let out = run(&m, &cfg(), ask("paused", Goal::Prompt), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.not_read, ["src/status.rs"]);
+    let mut req = ask("paused", Goal::Prompt);
+    req.previous = Some(&out.memory);
+    let next = run(&m, &cfg(), req, &s).await.unwrap();
+    assert_eq!(next.coverage.not_read, out.coverage.not_read);
+}

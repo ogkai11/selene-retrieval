@@ -125,6 +125,8 @@ pub trait Library: Send + Sync {
 pub enum Goal {
     /// A cited answer.
     Answer,
+    /// All checked evidence for an app that writes its own result.
+    Facts,
     /// A prompt for an AI agent, in the user's voice.
     Prompt,
 }
@@ -613,6 +615,35 @@ impl<'a> Work<'a> {
             w.resume(m);
         } else {
             w.first_look(progress).await?;
+        }
+        if w.req.goal == Goal::Facts {
+            // No second writer. Explicitly distinguish a lack of evidence from
+            // evidence of absence. The caller sees all index and reading gaps too.
+            let (text, missing) = if desk.cfg.wide {
+                let tried = w
+                    .plan
+                    .searches
+                    .iter()
+                    .chain(&w.plan.exact)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let missing = w
+                    .plan
+                    .needs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !w.facts.iter().any(|f| f.needs.contains(&(i + 1))))
+                    .map(|(_, need)| Missing {
+                        what: format!("No checked evidence for “{need}”"),
+                        looked_for: tried.clone(),
+                    })
+                    .collect();
+                (w.facts_text(), missing)
+            } else {
+                (w.passages_text(), Vec::new())
+            };
+            return Ok(w.finish(text, Vec::new(), missing));
         }
         w.decide(progress).await
     }
@@ -1505,18 +1536,16 @@ impl<'a> Work<'a> {
                     .by_file
                     .get(&f.file)
                     .map_or_else(|| f.rel_path.clone(), |i| self.name(*i));
-                out.push_str(&format!("### {name}\n"));
+                out.push_str(&format!("### {}\n", name.replace(['\r', '\n'], " ")));
             }
             out.push_str(&format!("[{}] :{}-{}", f.n, f.line_start, f.line_end));
+            let text = f.text.replace(['\r', '\n'], " ");
             if f.essential {
                 // The exact words matter where the work can go wrong; elsewhere they only cost.
                 let quote: String = f.quote.split_whitespace().collect::<Vec<_>>().join(" ");
-                out.push_str(&format!(
-                    " (essential) {} \u{201c}{quote}\u{201d}\n",
-                    f.text
-                ));
+                out.push_str(&format!(" (essential) {} \u{201c}{quote}\u{201d}\n", text));
             } else {
-                out.push_str(&format!(" {}\n", f.text));
+                out.push_str(&format!(" {text}\n"));
             }
         }
         out
@@ -1618,7 +1647,11 @@ impl<'a> Work<'a> {
                 f.rel_path.clone()
             }
         };
-        let text = places::expand(&text, &facts, name, self.req.goal == Goal::Answer);
+        let text = match self.req.goal {
+            Goal::Facts => text,
+            Goal::Answer => places::expand(&text, &facts, name, true),
+            Goal::Prompt => places::expand(&text, &facts, name, false),
+        };
         let spent = self.desk.spent.lock().map(|s| *s).unwrap_or_default();
         tracing::info!(target: "sr_core::scout",
             files = coverage.files_in_scope, considered = coverage.files_considered,

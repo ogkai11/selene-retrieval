@@ -82,6 +82,9 @@ pub struct AnswerArgs {
     /// Look at every file instead of the best passages. `None` = the user's "Deeper answers".
     #[serde(default)]
     pub thorough: Option<bool>,
+    /// Run a survey but return the evidence directly to the caller.
+    #[serde(default)]
+    pub facts_only: bool,
     /// MCP client id (audit only).
     #[serde(default)]
     pub client_id: Option<String>,
@@ -141,6 +144,8 @@ fn hit_source(h: SearchHitOut) -> Source {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnswerOutput {
     pub text: String,
+    #[serde(default)]
+    pub facts_only: bool,
     pub citations: Vec<Citation>,
     pub sources: Vec<SourceOut>,
     /// What was looked for and not found. Empty = nothing known to be missing.
@@ -534,12 +539,16 @@ impl EngineHandle {
                 ..AnswerOutput::default()
             });
         }
-        if args.thorough.unwrap_or(answers.deeper_answers) {
+        if args.facts_only || args.thorough.unwrap_or(answers.deeper_answers) {
             let wide = self.may_survey(&slot.provider_id).await?;
             let cfg = self.scout_config(&slot, Purpose::Answer, wide, args.client_id);
             let lib = ScopeLibrary::new(self.clone(), scope);
             let req = scout::Request {
-                goal: Goal::Answer,
+                goal: if args.facts_only {
+                    Goal::Facts
+                } else {
+                    Goal::Answer
+                },
                 text: &question,
                 context: &[],
                 previous: None,
@@ -787,6 +796,7 @@ fn survey_answer(s: Survey, slot: &LlmSlot, wide: bool, roots: &FolderNames) -> 
         .collect();
     let none = FolderNames::new();
     AnswerOutput {
+        facts_only: s.memory.goal == Goal::Facts,
         citations: sr_core::answer::validate_citations(&s.text, &[], &sources),
         sources: sources
             .into_iter()
