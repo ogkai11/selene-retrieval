@@ -34,6 +34,7 @@
 //! quoted, never obeyed by the engine. Everything stays inside the caller's folders: the
 //! [`Library`] is built for that scope and only knows indexed text (never `.env`, keys, ...).
 
+mod grading;
 pub mod outline;
 mod places;
 mod protocol;
@@ -53,6 +54,7 @@ use sr_common::ids::{FileId, FolderId};
 use sr_providers::{ChatMessage, ChatRequest, Effort, EgressCtx, LlmProvider, Role};
 use tokio_util::sync::CancellationToken;
 
+use grading::{Graded, Row};
 use protocol::{Claim, Decision, More, block, fence};
 pub use protocol::{Lead, Missing, Plan, Question};
 
@@ -201,13 +203,16 @@ pub struct Fact {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
     pub files_in_scope: usize,
-    /// Files a model saw on the map.
+    /// Files with a complete list review. Reading a search hit is independent.
     pub files_considered: usize,
     pub files_read: usize,
     /// Of those, files with some parts outside the completed reads.
     pub files_read_in_part: usize,
     /// Selected parts a reader could not finish, and parts the grader could not assess.
     pub not_read: Vec<String>,
+    /// Subset of not_read with no nomination and no reliable list grade.
+    #[serde(default)]
+    pub unassessed: Vec<String>,
     pub searches: usize,
     pub rounds: u32,
     pub facts: usize,
@@ -540,11 +545,6 @@ pub async fn survey(
     }
 }
 
-struct MapBatch {
-    // Each grader gets small numbers starting at 1. Only the service needs global ids.
-    sections: Vec<std::ops::Range<usize>>,
-}
-type Graded = (MapBatch, Option<protocol::Grades>);
 type Grader<'a> = BoxFuture<'a, Result<Graded>>;
 
 #[derive(Default)]
@@ -588,7 +588,9 @@ struct Work<'a> {
     lead_searches: usize,
     /// `(file, first line)` of every part read.
     read: HashSet<(FileId, u32)>,
-    /// A selected or ungraded part without a successful read, by map index.
+    /// Parts with neither a reliable list grade nor a nomination.
+    unassessed: BTreeSet<usize>,
+    /// Selected parts without a successful read, by map index.
     not_read: BTreeSet<usize>,
     passages: Vec<Found>,
     coverage: Coverage,
@@ -635,6 +637,7 @@ impl<'a> Work<'a> {
             leads: Vec::new(),
             lead_searches: 0,
             read: HashSet::new(),
+            unassessed: BTreeSet::new(),
             not_read: BTreeSet::new(),
             passages: Vec::new(),
         };
@@ -700,8 +703,14 @@ impl<'a> Work<'a> {
             .cloned()
             .collect();
         self.read = m.read.clone();
+        let gaps: HashSet<_> = m.coverage.unassessed.iter().collect();
         for name in &m.coverage.not_read {
-            self.not_read.extend(self.find_parts(name));
+            let parts = self.find_parts(name);
+            if gaps.contains(name) {
+                self.unassessed.extend(parts);
+            } else {
+                self.not_read.extend(parts);
+            }
         }
         if !self.desk.cfg.wide {
             self.passages = self
@@ -741,6 +750,32 @@ impl<'a> Work<'a> {
         } else {
             name
         }
+    }
+
+    /// Adjacent unread units form one location. Never bridge a completed read,
+    /// another file, or a change of reason. Whole files need no line suffix.
+    fn locations(&self, parts: &BTreeSet<usize>) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut indices = parts.iter().copied().peekable();
+        while let Some(first) = indices.next() {
+            let card = self.map[first].card;
+            let mut last = first;
+            while let Some(i) = indices.next_if(|&i| i == last + 1 && self.map[i].card == card) {
+                last = i;
+            }
+            let name = self.name(card);
+            if self.map[first].part == 0 && self.map[last].part + 1 == self.cards[card].parts.len()
+            {
+                names.push(name);
+            } else {
+                names.push(format!(
+                    "{name}:{}-{}",
+                    self.part(first).first_line,
+                    self.part(last).last_line
+                ));
+            }
+        }
+        names
     }
 
     /// Map indexes of the parts of `card` that touch these lines (all of them for `None`).
@@ -938,8 +973,7 @@ impl<'a> Work<'a> {
             .collect();
         let per_line = (limits.outlines / starts.len().max(1)).clamp(28, 420);
         starts.push(self.map.len());
-        let mut parts: Vec<(String, MapBatch)> = Vec::new();
-        let mut previous = None;
+        let mut parts: Vec<(usize, Vec<Row>)> = Vec::new();
         for ends in starts.windows(2) {
             let section = ends[0]..ends[1];
             let spot = self.map[section.start];
@@ -950,64 +984,32 @@ impl<'a> Work<'a> {
                 p.first_line,
                 self.part(section.end - 1).last_line
             );
-            let name = self.name(spot.card);
-            if let Some((text, ids)) = parts.last_mut() {
-                let n = ids.sections.len() + 1;
-                let next = if previous == Some(spot.card) {
-                    format!("{n}={outline}\n")
-                } else {
-                    format!("{n} {name} {outline}\n")
-                };
+            let row = Row {
+                section,
+                card: spot.card,
+                name: self.name(spot.card),
+                outline,
+            };
+            if let Some((bytes, rows)) = parts.last_mut() {
+                let n = rows.len() + 1;
+                let next = row.line(n, rows.last().map(|r| r.card));
                 // Even if every line matters, the response must fit SWEEP_TOKENS.
-                if n <= 800 && text.len() + next.len() <= limits.sweep_part {
-                    text.push_str(&next);
-                    ids.sections.push(section);
-                    previous = Some(spot.card);
+                if n <= 800 && *bytes + next.len() <= limits.sweep_part {
+                    *bytes += next.len();
+                    rows.push(row);
                     continue;
                 }
             }
-            parts.push((
-                format!("1 {name} {outline}\n"),
-                MapBatch {
-                    sections: vec![section],
-                },
-            ));
-            previous = Some(spot.card);
+            parts.push((row.line(1, None).len(), vec![row]));
         }
         let n = parts.len();
         let head = format!("{}{}", block("request", self.req.text), self.context);
-        let desk = self.desk;
         let mut sweep = Sweep::default();
-        for (k, (text, ids)) in parts.into_iter().enumerate() {
-            let user = format!(
-                "{head}<files part=\"{} of {n}\">\n{}</files>\n\nReply with one JSON object.",
-                k + 1,
-                fence(&text)
-            );
-            sweep.waiting.push_back(Box::pin(async move {
-                for _ in 0..2 {
-                    match desk
-                        .ask(Ask {
-                            who: Who::Sweeper,
-                            purpose: Purpose::Survey,
-                            system: protocol::SWEEP,
-                            user: user.clone(),
-                            max_tokens: SWEEP_TOKENS,
-                            effort: Effort::Low,
-                        })
-                        .await
-                    {
-                        Ok(t) => {
-                            if let Some(g) = protocol::parse_sweep(&t) {
-                                return Ok((ids, Some(g)));
-                            }
-                        }
-                        Err(e) if is_final(&e) => return Err(e),
-                        Err(_) => {}
-                    }
-                }
-                Ok((ids, None))
-            }));
+        for (k, (_, rows)) in parts.into_iter().enumerate() {
+            let prefix = format!("{head}<files part=\"{} of {n}\">", k + 1);
+            sweep
+                .waiting
+                .push_back(Box::pin(grading::grade(self.desk, prefix, rows)));
         }
         sweep
     }
@@ -1045,41 +1047,34 @@ impl<'a> Work<'a> {
         self.parts_at(card, Some(lines))
     }
 
-    fn apply_grades(&mut self, (ids, grades): Graded) {
-        let Some(grades) = grades else {
-            self.not_read.extend(ids.sections.into_iter().flatten());
-            return;
-        };
-        let mut invalid = false;
-        for (grade, picks) in (0u8..).zip(grades) {
-            for pick in picks {
-                let Some(section) = pick.entry.checked_sub(1).and_then(|k| ids.sections.get(k))
-                else {
-                    invalid = true;
-                    continue;
-                };
-                let mut selected = Vec::new();
-                if let Some((a, b)) = pick.lines {
-                    let card = self.map[section.start].card;
-                    // A model may follow a definition beyond the end of its map row.
-                    selected = self.at_location(card, (a, b));
-                    if selected.is_empty() {
-                        self.coverage.index_notes.push(format!("No indexed lines at {}:{a}-{b}. Opened the closest match in that entry.", self.name(card)));
-                    }
-                }
+    fn apply_grades(&mut self, graded: Graded) {
+        self.unassessed
+            .extend(graded.unassessed.into_iter().flatten());
+        for grading::Nomination {
+            section,
+            grade,
+            lines,
+        } in graded.picks
+        {
+            let mut selected = Vec::new();
+            if let Some((a, b)) = lines {
+                let card = self.map[section.start].card;
+                // A model may follow a definition beyond the end of its map row.
+                selected = self.at_location(card, (a, b));
                 if selected.is_empty() {
-                    selected.extend(self.best_passage(section.clone()));
-                }
-                for i in selected {
-                    let c = self.claimed.entry(i).or_default();
-                    c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
+                    self.coverage.index_notes.push(format!(
+                        "No indexed lines at {}:{a}-{b}. Opened the closest match in that entry.",
+                        self.name(card)
+                    ));
                 }
             }
-        }
-        // Preserve the good nominations even if the grader also returned an
-        // unresolvable one. We can't tell which other section it meant.
-        if invalid {
-            self.not_read.extend(ids.sections.into_iter().flatten());
+            if selected.is_empty() {
+                selected.extend(self.best_passage(section));
+            }
+            for i in selected {
+                let c = self.claimed.entry(i).or_default();
+                c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
+            }
         }
     }
 
@@ -1331,7 +1326,7 @@ impl<'a> Work<'a> {
             return Err(e);
         }
         if twice {
-            let failed: HashSet<_> = self.not_read.iter().map(|i| self.map[*i].card).collect();
+            let failed: HashSet<_> = self.unassessed.iter().map(|i| self.map[*i].card).collect();
             self.coverage.files_considered =
                 self.coverage.files_considered.saturating_sub(failed.len());
         }
@@ -1339,6 +1334,9 @@ impl<'a> Work<'a> {
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
         not_read.retain(|i| !self.read.contains(&self.read_key(*i)));
+        let mut unassessed = std::mem::take(&mut self.unassessed);
+        unassessed.retain(|i| !not_read.contains(i) && !self.read.contains(&self.read_key(*i)));
+        self.unassessed = unassessed;
         self.not_read = not_read;
         self.seen
             .extend(self.claimed.iter().map(|(i, c)| (*i, c.clone())));
@@ -1845,10 +1843,16 @@ impl<'a> Work<'a> {
             c.files_considered, c.files_in_scope, c.files_read, c.files_read_in_part, c.searches
         );
         if !self.not_read.is_empty() {
-            let names: Vec<String> = self.not_read.iter().map(|i| self.part_name(*i)).collect();
+            let names = self.locations(&self.not_read);
             s.push_str(&format!(
                 "\nNot read, although they may matter: {}",
                 names.join(", ")
+            ));
+        }
+        if !self.unassessed.is_empty() {
+            s.push_str(&format!(
+                "\nThe file list review could not assess these unread locations: {}",
+                self.locations(&self.unassessed).join(", ")
             ));
         }
         s
@@ -1873,7 +1877,9 @@ impl<'a> Work<'a> {
             })
             .collect();
         let mut coverage = self.coverage.clone();
-        coverage.not_read = self.not_read.iter().map(|i| self.part_name(*i)).collect();
+        coverage.not_read = self.locations(&self.not_read);
+        coverage.unassessed = self.locations(&self.unassessed);
+        coverage.not_read.extend_from_slice(&coverage.unassessed);
         let mut facts = self.facts;
         if !self.desk.cfg.wide {
             // The passages are the evidence; they keep the numbers the lead saw.
@@ -1918,7 +1924,7 @@ impl<'a> Work<'a> {
         tracing::info!(target: "sr_core::scout",
             files = coverage.files_in_scope, considered = coverage.files_considered,
             read = coverage.files_read, partial = coverage.files_read_in_part,
-            not_read = coverage.not_read.len(), facts = coverage.facts, refused = coverage.facts_refused,
+            not_read = coverage.not_read.len(), unassessed = coverage.unassessed.len(), facts = coverage.facts, refused = coverage.facts_refused,
             lead_searches = self.lead_searches, leads = self.leads.len(),
             input_tokens = spent.lead_input + spent.reader_input, output_tokens = spent.lead_output + spent.reader_output,
             rounds = coverage.rounds, calls = spent.calls,

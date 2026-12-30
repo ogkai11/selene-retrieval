@@ -946,12 +946,14 @@ async fn failed_map_and_missing_text_are_never_counted_as_success() {
         .unwrap();
     assert_eq!(out.coverage.files_considered, 0);
     assert_eq!(out.coverage.not_read.len(), 3);
+    assert_eq!(out.coverage.unassessed, out.coverage.not_read);
     m.sweep = Box::new(|_| Ok(r#"{"maybe":[3]}"#.into()));
     s.texts.remove(&s.cards[2].file);
     let out = run(&m, &cfg(), ask("paused", Goal::Prompt), &s)
         .await
         .unwrap();
     assert_eq!(out.coverage.not_read, ["src/status.rs"]);
+    assert!(out.coverage.unassessed.is_empty());
     let mut req = ask("paused", Goal::Prompt);
     req.previous = Some(&out.memory);
     let next = run(&m, &cfg(), req, &s).await.unwrap();
@@ -1151,4 +1153,115 @@ async fn a_follow_up_cannot_start_a_recursive_survey_and_unresolved_places_stay_
     assert_eq!(out.coverage.files_considered, 4);
     assert_eq!(out.coverage.files_read, 2);
     assert_eq!(out.coverage.not_read, ["docs/rules.md"]);
+}
+
+/// One batch with 198 files and 3,851 reading units, matching the scale of the
+/// reported warning. Use synthetic text and scripted replies only.
+fn large_batch() -> Shelf {
+    let names: Vec<_> = (1..=198).map(|i| format!("doc{i}.txt")).collect();
+    let mut s = shelf(
+        &names
+            .iter()
+            .map(|n| (n.as_str(), "test"))
+            .collect::<Vec<_>>(),
+    );
+    for (i, card) in s.cards.iter_mut().enumerate() {
+        let lines = 19 + u32::from(i < 89);
+        let text = s.texts.get_mut(&card.file).unwrap();
+        text.lines = (1..=lines).map(|n| (n, "x".repeat(400))).collect();
+        card.parts = outline::passages("txt", text, 20_000, 10);
+    }
+    assert_eq!(s.cards.iter().map(|c| c.parts.len()).sum::<usize>(), 3851);
+    s
+}
+
+#[tokio::test]
+async fn an_unknown_id_retries_smaller_lists_and_keeps_every_valid_nomination() {
+    let s = large_batch();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["no match"]}"#.into();
+    m.sweep = Box::new(|map| {
+        if map.contains("198 doc198.txt ") {
+            Ok(r#"{"must":["1:10",199]}"#.into())
+        } else if map.contains("1 doc1.txt ") {
+            assert!(!map.contains("doc100.txt"));
+            Ok(r#"{"likely":[99]}"#.into())
+        } else {
+            assert!(map.contains("1 doc100.txt ") && map.contains("99 doc198.txt "));
+            Ok(r#"{"maybe":[99]}"#.into())
+        }
+    });
+    let out = run(&m, &cfg(), ask("no match", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::SWEEP).len(), 3);
+    assert_eq!(out.coverage.files_considered, 198);
+    assert_eq!(out.coverage.files_read, 3);
+    assert!(out.coverage.not_read.is_empty());
+    assert!(out.coverage.unassessed.is_empty());
+    assert_eq!(
+        out.looked_at
+            .iter()
+            .map(|l| l.part.as_str())
+            .collect::<Vec<_>>(),
+        ["doc1.txt:10-10", "doc99.txt:1-1", "doc198.txt:1-1"]
+    );
+}
+
+#[tokio::test]
+async fn persistent_grading_gaps_stop_at_the_failed_subset_and_skip_successful_reads() {
+    let s = large_batch();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["no match"]}"#.into();
+    m.sweep = Box::new(|map| {
+        if map.contains("198 doc198.txt ") {
+            Ok("bad JSON".into())
+        } else if map.contains("1 doc1.txt ") {
+            Ok(r#"{"must":["1:10","?"]}"#.into())
+        } else {
+            Ok(r#"{"maybe":[]}"#.into())
+        }
+    });
+    let out = run(&m, &cfg(), ask("no match", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::SWEEP).len(), 3);
+    assert_eq!(out.coverage.files_considered, 99);
+    assert_eq!(out.coverage.files_read, 1);
+    let gaps = &out.coverage.unassessed;
+    assert_eq!(gaps.len(), 100);
+    assert_eq!(&gaps[..3], ["doc1.txt:1-9", "doc1.txt:11-20", "doc2.txt"]);
+    assert_eq!(gaps.last().unwrap(), "doc99.txt");
+    assert_eq!(&out.coverage.not_read, gaps);
+    let mut req = ask("no match", Goal::Facts);
+    req.previous = Some(&out.memory);
+    let resumed = run(&m, &cfg(), req, &s).await.unwrap();
+    assert_eq!(&resumed.coverage.unassessed, gaps);
+    assert_eq!(&resumed.coverage.not_read, gaps);
+}
+
+#[tokio::test]
+async fn a_bad_location_retries_only_its_row_even_when_the_path_was_abbreviated() {
+    let line = "x".repeat(390);
+    let s = shelf(&[("long.txt", &format!("{line}\n{line}\n{line}"))]);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["no match"]}"#.into();
+    m.sweep = Box::new(|map| {
+        if map.contains("2=2-2 ") {
+            Ok(r#"{"likely":["2:bad"]}"#.into())
+        } else {
+            assert!(map.contains("1 long.txt 2-2 "));
+            assert!(!map.contains("3-3 "));
+            Ok(r#"{"must":["1:2"]}"#.into())
+        }
+    });
+    let out = run(&m, &cfg(), ask("no match", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::SWEEP).len(), 2);
+    assert_eq!(out.coverage.files_considered, 1);
+    assert_eq!(out.looked_at.len(), 1);
+    assert_eq!(out.looked_at[0].part, "long.txt:2-2");
+    assert_eq!(out.looked_at[0].grade, Some(0));
+    assert!(out.coverage.not_read.is_empty());
 }

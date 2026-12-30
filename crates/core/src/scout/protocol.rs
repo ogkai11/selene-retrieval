@@ -177,50 +177,77 @@ pub(super) struct Pick {
     pub lines: Option<(u32, u32)>,
 }
 
-pub(super) type Grades = [Vec<Pick>; 3];
+#[derive(Default)]
+pub(super) struct Grades {
+    pub picks: [Vec<Pick>; 3],
+    /// One-based IDs. An unknown ID could refer to any row in this request.
+    pub retry: std::collections::BTreeSet<usize>,
+}
 
-pub(super) fn parse_sweep(text: &str) -> Option<Grades> {
+fn location(range: &str) -> Option<(u32, u32)> {
+    let (first, last) = range.split_once(['-', '–']).unwrap_or((range, range));
+    let a = first.trim().parse::<u32>().ok()?;
+    let b = last.trim().parse::<u32>().ok()?;
+    (a > 0 && b > 0).then_some((a.min(b), a.max(b)))
+}
+
+pub(super) fn parse_sweep(text: &str, rows: usize) -> Option<Grades> {
     let v = extract_json(text)?;
-    fn pick(n: &Value) -> Option<Pick> {
-        if let Some(id) = n.as_u64() {
-            return Some(Pick {
-                entry: usize::try_from(id).ok()?,
-                lines: None,
-            });
-        }
-        let s = n.as_str()?.trim();
-        let (id, lines) = match s.split_once(':') {
-            Some((id, r)) => {
-                let (first, last) = r.split_once('-').unwrap_or((r, r));
-                let a = first.trim().parse::<u32>().ok()?;
-                let b = last.trim().parse::<u32>().ok()?;
-                (id, Some((a.min(b), a.max(b))))
-            }
-            None => (s, None),
-        };
-        Some(Pick {
-            entry: id.trim().parse().ok()?,
-            lines,
-        })
+    let keys = ["must", "likely", "maybe"];
+    if !keys.iter().any(|k| v.get(k).is_some_and(Value::is_array)) {
+        return None;
     }
-    let read = |k: &str| -> Vec<Pick> {
-        let Some(values) = v.get(k) else {
-            return Vec::new();
-        };
-        // Zero isn't a map number. Report any malformed nomination to the caller.
-        let invalid = Pick {
-            entry: 0,
-            lines: None,
+    let mut out = Grades::default();
+    let mut ambiguous = false;
+    for (key, picks) in keys.into_iter().zip(&mut out.picks) {
+        let Some(values) = v.get(key).filter(|v| !v.is_null()) else {
+            continue;
         };
         let Some(numbers) = values.as_array() else {
-            return vec![invalid];
+            ambiguous = true;
+            continue;
         };
-        numbers.iter().map(|n| pick(n).unwrap_or(invalid)).collect()
-    };
-    let keys = ["must", "likely", "maybe"];
-    keys.iter()
-        .any(|k| v.get(k).is_some())
-        .then(|| keys.map(read))
+        for value in numbers {
+            let raw = value.as_str().unwrap_or_default().trim();
+            let (id, range) = raw
+                .split_once(':')
+                .map_or((raw, None), |(id, r)| (id, Some(r)));
+            let entry = value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .or_else(|| id.trim().parse().ok());
+            let Some(entry) = entry.filter(|n| (1..=rows).contains(n)) else {
+                ambiguous = true;
+                continue;
+            };
+            if let Some(range) = range {
+                // A malformed location still identifies the row. Keep the nomination
+                // and retry that row alone. Accept multiple explicit lines for one ID.
+                let before = picks.len();
+                for part in range.split_terminator(',') {
+                    if let Some(lines) = location(part) {
+                        picks.push(Pick {
+                            entry,
+                            lines: Some(lines),
+                        });
+                    } else {
+                        out.retry.insert(entry);
+                    }
+                }
+                if range.is_empty() {
+                    out.retry.insert(entry);
+                }
+                if picks.len() > before {
+                    continue;
+                }
+            }
+            picks.push(Pick { entry, lines: None });
+        }
+    }
+    if ambiguous {
+        out.retry.extend(1..=rows);
+    }
+    Some(out)
 }
 
 fn line_range(v: Option<&Value>) -> Option<(u32, u32)> {
@@ -511,7 +538,7 @@ mod tests {
         );
         assert!(parse_plan("{\"intent\":\"x\",\"needs\":[]}").is_none());
         assert_eq!(
-            parse_sweep(r#"{"must":[3,"4:12-14"],"maybe":["9"]}"#),
+            parse_sweep(r#"{"must":[3,"4:12-14"],"maybe":["9"]}"#, 9).map(|g| g.picks),
             Some([
                 vec![
                     Pick {
@@ -530,8 +557,34 @@ mod tests {
                 }]
             ])
         );
-        assert!(parse_sweep("{\"files\":[1]}").is_none());
-        assert!(parse_sweep("no").is_none());
+        assert!(parse_sweep("{\"files\":[1]}", 1).is_none());
+        assert!(parse_sweep("no", 1).is_none());
+    }
+
+    #[test]
+    fn malformed_locations_keep_their_row_and_other_valid_picks() {
+        let g = parse_sweep(r#"{"must":["3:7,9–11","1:?"],"likely":["2:0"]}"#, 4).unwrap();
+        assert_eq!(g.retry, [1, 2].into());
+        assert_eq!(g.picks[0][0].lines, Some((7, 7)));
+        assert_eq!(g.picks[0][1].lines, Some((9, 11)));
+        assert_eq!(
+            g.picks[0][2],
+            Pick {
+                entry: 1,
+                lines: None
+            }
+        );
+        let g = parse_sweep(r#"{"must":["1:7-11,"],"maybe":null}"#, 4).unwrap();
+        assert!(g.retry.is_empty());
+        assert_eq!(g.picks[0][0].lines, Some((7, 11)));
+        assert!(parse_sweep(r#"{"maybe":null}"#, 4).is_none());
+        for invalid in [
+            r#"{"must":[0]}"#,
+            r#"{"must":[5]}"#,
+            r#"{"must":[],"maybe":false}"#,
+        ] {
+            assert_eq!(parse_sweep(invalid, 4).unwrap().retry.len(), 4);
+        }
     }
 
     #[test]
