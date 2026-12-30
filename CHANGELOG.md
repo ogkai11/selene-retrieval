@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Thorough answers and prompts start reading selected passages while the file list is still being graded. Local searches cover the request and each need. Claude uses Haiku 5.5 for grading and Sonnet 5.6 at low effort for reading. Sonnet costs more per read.
+- Thorough answers and prompts start reading selected passages while the file list is still being graded. Local searches cover the request and each need. When the grader names a file without lines, local vectors locate a passage even outside the global top results. Claude uses Haiku 5.5 for grading and Sonnet 5.6 at low effort for reading. Sonnet costs more per read.
 - Progress counts files with passages already read. The survey waits for selected reads to finish and reports unread material if a reader fails.
 - **The background service uses far less memory.** On Windows it rests at about 110 MB instead of up to 5 GB with the large search model, and starts at 30 MB instead of 700 MB. The search model is loaded when something is searched or indexed and let go when it is idle, and the file reader starts only when there are files to read.
 - Claude sign-in runs use about half of your plan per request: Claude Code no longer sends each prompt a second time to name the session, and no longer pays for a cache that is never read.

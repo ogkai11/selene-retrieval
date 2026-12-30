@@ -21,20 +21,22 @@ Research before the design (papers and products on agentic search, "lost in the 
 
 | Step | Who | What |
 |---|---|---|
-| Map | code | Each indexed file appears by path, with its definitions, headings or opening words. Each section of about 3,200 characters has its own number. Continuations share the path. |
+| Map | code | Each indexed file appears by path, with its definitions, headings or opening words. Sections of up to about 20,000 characters have separate IDs, with line numbers for names and headings. Continuations share the path. |
 | Plan | the user's model | What has to be known (needs), searches in the words the files would use, literal names. |
-| Sweep | map grader | Independently grades each section on the map as must, likely, maybe or irrelevant. |
-| Gather | code | Searches the entire scoped index for the request, each need, the plan's searches and literal terms. A hit selects the passages touching it. A grade selects its whole section. **Neither route can veto the other.** |
+| Sweep | map grader | Independently nominates exact lines, ranges or entries to locate by meaning. Grades them must, likely or maybe. |
+| Gather | code | Searches the entire scoped index for the request, each need, the plan's searches and literal terms. A hit selects the passages touching it. An explicit range selects every passage touching those lines. A single landmark opens its containing indexed chunk. A nomination by ID opens the strongest local match within its entry. **Neither route can veto the other.** |
 | Read | readers | Read the union in parallel, including maybes. The grade, number of routes and search rank set priority. Each fact comes with 3 to 8 words copied from the passage. |
 | Check | code | Verify the quote in the supplied passage and correct the line range. Reject a fact without matching words. |
-| Follow | code + readers | What a reader sees mentioned and defined elsewhere is looked up and queued at once: the second hop. |
-| Second look | reader model | A second reader goes over the parts that turned out to be essential, knowing what the first one found. |
+| Follow | code + readers | Readers can request a follow-up for missing evidence. Follow-ups and second looks do not start further investigations. |
+| Second look | reader model | A second reader revisits units containing essential quotes, knowing what the first one found. |
 | Decide | user’s model | For answers and prompts, check the evidence and ask for another round if needed, or write the result. With `context_answer(factsOnly: true)`, return the evidence directly, without this step. |
 | Places | code | In answers, expand lists such as `[[3, 8-12]]` and `[[rest]]`. In the Prompt Enhancer, expand inline references only. All places stay in the separate panel. |
 
 Planning and grading overlap. When the plan's local searches return, reading can begin while other map batches are still being graded. The map and readers share the same concurrency limit. A scope that fits one reading batch skips grading.
 
-Each map section has smaller reading units of about 720 characters, split at line boundaries. One hybrid search selects up to 20 ranked hits. Literal terms occurring on up to 60 lines select every hit. More common terms get a separate ranked search across the whole index and a note. A hit spanning multiple units selects all of them. Overlaps share the same units, and neighbouring units can travel together. Readers can name a continuation by path and line. Up to 60 leads get follow-up searches of three hits each. The result flags unresolved leads.
+For unlocated nominations, one local scan scores each indexed chunk against the plan needs by cosine similarity. The best score across needs ranks passages within an entry. This works even in a file outside the global top results. It uses the existing scoped embeddings. A missing vector cannot veto a nomination. If ranking fails, the first passage of the entry is still available and a failure note accompanies the result.
+
+Each map section has smaller reading units of about 720 characters, split at line boundaries. One hybrid search selects up to 20 ranked hits. Literal terms occurring on up to 60 lines select every hit. More common terms get a separate ranked search across the whole index and a note. A hit spanning multiple units selects all of them. Overlaps share the same units, and neighbouring units can travel together. Readers can request precise continuations by path and line range. An unqualified file lead asks for the best local passage there. Up to 60 leads get follow-up searches of three hits each. For suggestions beyond that hop, known unread locations go in `not_read` and unresolved topics go in the notes.
 
 The 24,000-character target sizes individual reader requests. It does not cap the total. A longer line is delivered across multiple requests with its original number. The app and survey no longer stop at a wall-clock deadline. Cancellation, provider failures and network connection and idle protections still apply. Progress counts distinct files with successfully returned passages after each report. A partial file counts once. Failed reads and ungraded sections that were not read stay in `not_read`, including on refinement.
 
@@ -126,7 +128,7 @@ Limits of the measurement: **the engine was tuned on these same ten tasks** (§3
 
 ### What the offline check measures
 
-The earlier readers' checked facts covered 125 of 127 essential and 545 of 598 needed places. In a local check, the saved nominations for those ten tasks overlapped 126 essential and 568 needed places. Splitting those same ranges into the new units and adding local hybrid hits overlapped 126 and 572. This used the ten original requests and the three available saved plans, 103 local queries in total, with a median query time of 21.8 ms on the Windows PC. The check counted a place if any of its lines overlapped. It reuses earlier nominations and measures neither fresh grading nor the checked facts of new readers. It cannot establish that coverage held. Fresh tasks and a comparison of work completed with each prompt remain open.
+The earlier readers' checked facts covered 125 of 127 essential and 545 of 598 needed places. In a local check, the saved nominations for those ten tasks overlapped 126 essential and 568 needed places. Splitting those same ranges into the new units and adding local hybrid hits overlapped 126 and 572. This used the ten original requests and the three available saved plans, 103 local queries in total, with a median query time of 21.8 ms on the Windows PC. The check counted a place if any of its lines overlapped. It treats earlier nominations as explicit line ranges. It does not measure new grading, automatic placement of unlocated nominations, or the checked facts of new readers. It cannot establish that coverage held. Fresh tasks and a comparison of work completed with each prompt remain open.
 
 ## 6. Limits
 
