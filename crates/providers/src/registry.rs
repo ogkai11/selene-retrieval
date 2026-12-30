@@ -152,7 +152,7 @@ impl ProviderSpec {
     }
 
     /// The models this row offers without asking the provider: its `models` list, else the
-    /// default model then the utility model (deduplicated).
+    /// default, utility and survey models (deduplicated).
     pub fn model_hints(&self) -> Vec<crate::llm::ModelInfo> {
         if !self.models.is_empty() {
             return self
@@ -166,9 +166,14 @@ impl ProviderSpec {
                 .collect();
         }
         let mut out: Vec<crate::llm::ModelInfo> = Vec::new();
-        for m in [&self.default_model, &self.utility_model]
-            .into_iter()
-            .flatten()
+        for m in [
+            &self.default_model,
+            &self.utility_model,
+            &self.sweep_model,
+            &self.reader_model,
+        ]
+        .into_iter()
+        .flatten()
         {
             if !m.is_empty() && !out.iter().any(|x| &x.id == m) {
                 out.push(crate::llm::ModelInfo {
@@ -364,9 +369,12 @@ mod tests {
             let p = manifest().get(id).unwrap();
             assert_eq!(p.sweeper(), "claude-haiku-5-5");
             assert_eq!(p.reader(), "claude-sonnet-5-6");
+            assert!(p.model_hints().iter().any(|m| m.id == p.sweeper()));
+            assert!(p.model_hints().iter().any(|m| m.id == p.reader()));
         }
         let p = manifest().get("codex").unwrap();
         assert_eq!(p.sweeper(), p.reader());
+        assert_eq!(p.reader(), "gpt-6-luna-low");
     }
 
     #[test]

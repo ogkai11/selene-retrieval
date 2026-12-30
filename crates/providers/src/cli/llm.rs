@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sr_common::Result;
-use sr_common::error::{Error, ErrorCode};
+use sr_common::error::{Error, ErrorCode, Purpose};
 use tokio_util::sync::CancellationToken;
 
 use super::discover::CliPath;
 use super::process::{self, Running, WorkDir};
 use super::{CliKind, claude, codex, prompt, status};
 use crate::llm::{Caps, ChatRequest, ChatResponse, ChatStream, Effort, LlmProvider, ModelInfo};
-use crate::privacy::PrivacyGate;
+use crate::privacy::{EgressCtx, PrivacyGate};
 use crate::registry::ProviderSpec;
 use crate::remote::{Egress, Limiter, RemoteSettings};
 
@@ -32,7 +32,7 @@ use crate::remote::{Egress, Limiter, RemoteSettings};
 pub const MIN_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A model id safe to pass on the command line (also through `cmd.exe` for npm shims).
-fn valid_model(m: &str) -> bool {
+pub(super) fn valid_model(m: &str) -> bool {
     !m.is_empty()
         && m.len() <= 100
         && !m.starts_with('-')
@@ -512,9 +512,44 @@ impl LlmProvider for CliLlm {
     }
     fn list_models<'a>(
         &'a self,
-        _cancel: &'a CancellationToken,
+        cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<ModelInfo>>> {
-        Box::pin(async move { Ok(crate::remote::discovery::registry_models(&self.spec)) })
+        Box::pin(async move {
+            if self.kind != CliKind::Codex {
+                return Ok(self.spec.model_hints());
+            }
+            // Codex may refresh the account catalog. This runs only on an explicit
+            // provider check, with the same permission and audit as API model lists.
+            self.egress
+                .call(
+                    Purpose::ListModels,
+                    0,
+                    self.kind.audit_host(),
+                    &EgressCtx::default(),
+                    cancel,
+                    || async {
+                        let args = ["debug".into(), "models".into()];
+                        let output = process::run_capped(
+                            &self.exe,
+                            &args,
+                            None,
+                            status::STATUS_TIMEOUT,
+                            self.kind.label(),
+                            8 << 20,
+                        )
+                        .await?;
+                        if output.success()
+                            && let Some(models) = codex::catalog(&output.stdout)
+                        {
+                            return Ok(models);
+                        }
+                        Err(Error::new(ErrorCode::ProviderRequest)
+                            .with_provider(self.kind.label())
+                            .with_detail("Codex did not return a usable model catalog"))
+                    },
+                )
+                .await
+        })
     }
     fn chat<'a>(
         &'a self,
