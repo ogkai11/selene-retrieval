@@ -73,6 +73,8 @@ pub struct Card {
     pub rel_path: String,
     /// The file from its first to its last line; one part unless it is long.
     pub parts: Vec<Part>,
+    /// Indexed definitions and their documentation, from the same parse as the map.
+    pub declarations: Vec<outline::Declaration>,
 }
 
 /// The smallest independently readable stretch of a file.
@@ -570,6 +572,8 @@ type Grader<'a> = BoxFuture<'a, Result<Graded>>;
 
 #[derive(Default)]
 struct Sweep<'a> {
+    /// Combine outline requests across all path batches, preserving every nomination.
+    inspect: BTreeSet<usize>,
     waiting: VecDeque<Grader<'a>>,
     running: FuturesUnordered<Grader<'a>>,
 }
@@ -801,13 +805,66 @@ impl<'a> Work<'a> {
 
     /// Map indexes of the parts of `card` that touch these lines (all of them for `None`).
     fn parts_at(&self, card: usize, lines: Option<(u32, u32)>) -> Vec<usize> {
-        self.cards[card]
-            .parts
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| lines.is_none_or(|(a, b)| a <= p.last_line && p.first_line <= b))
-            .map(|(k, _)| self.starts[card] + k)
-            .collect()
+        let parts = &self.cards[card].parts;
+        let (start, end) = match lines {
+            Some((a, b)) => (
+                parts.partition_point(|p| p.last_line < a),
+                parts.partition_point(|p| p.first_line <= b),
+            ),
+            None => (0, parts.len()),
+        };
+        (self.starts[card] + start..self.starts[card] + end).collect()
+    }
+
+    /// Preserve the contract of a function even when the search found a line
+    /// near its end. The attached comment and the definition are determined
+    /// by the grammar. Do not recursively expand neighbouring declarations.
+    fn with_contracts(&self, mut picked: Vec<usize>) -> Vec<usize> {
+        let Some(&first) = picked.first() else {
+            return picked;
+        };
+        let card = self.map[first].card;
+        let file = &self.cards[card];
+        if file.declarations.is_empty() {
+            return picked;
+        }
+        let mut more = BTreeSet::new();
+        for &i in &picked {
+            let p = self.part(i);
+            for decl in &file.declarations {
+                if decl.first_line > p.last_line {
+                    break;
+                }
+                if decl.last_line < p.first_line {
+                    continue;
+                }
+                if let Some(docs) = decl.docs {
+                    more.extend(self.parts_at(card, Some(docs)));
+                }
+                // The index can split "export", signature and body into
+                // different chunks on the same source line. A signature alone
+                // doesn't tell the reader what the code does.
+                if p.first_line <= decl.first_line
+                    && decl.first_line == p.last_line
+                    && let Some(chunks) = self.chunks.get(&file.file)
+                    && let Some(end) = chunks
+                        .iter()
+                        .filter(|f| f.lines.0 == decl.first_line)
+                        .map(|f| f.lines.1)
+                        .max()
+                {
+                    more.extend(
+                        self.parts_at(card, Some((decl.first_line, end.min(decl.last_line)))),
+                    );
+                }
+            }
+        }
+        if !more.is_empty() {
+            picked.extend(more);
+            picked.sort_unstable();
+            picked.dedup();
+        }
+        picked
     }
 
     fn name(&self, card: usize) -> String {
@@ -916,7 +973,7 @@ impl<'a> Work<'a> {
                     self.name(i),
                     f.line_start,
                     f.line_end,
-                    words.chars().take(160).collect::<String>()
+                    words
                 ));
             }
         }
@@ -995,7 +1052,7 @@ impl<'a> Work<'a> {
     /// only their own number and outline. Never drop the tail of a large map.
     fn sweep(&self, paths: bool, expand: Option<&BTreeSet<usize>>) -> Sweep<'a> {
         let limits = self.desk.cfg.limits;
-        let mut parts: Vec<(usize, Vec<Row>)> = Vec::new();
+        let mut rows = Vec::new();
         let mut sections = Vec::new();
         for (card, &start) in self.starts.iter().enumerate() {
             if expand.is_some_and(|set| !set.contains(&card)) {
@@ -1036,18 +1093,9 @@ impl<'a> Work<'a> {
                 name: self.name(spot.card),
                 outline,
             };
-            if let Some((bytes, rows)) = parts.last_mut() {
-                let n = rows.len() + 1;
-                let next = row.line(n, rows.last().map(|r| r.card));
-                // Even if every line matters, the response must fit SWEEP_TOKENS.
-                if n <= 800 && *bytes + next.len() <= limits.sweep_part {
-                    *bytes += next.len();
-                    rows.push(row);
-                    continue;
-                }
-            }
-            parts.push((row.line(1, None).len(), vec![row]));
+            rows.push(row);
         }
+        let parts = grading::batches(rows, paths, limits.sweep_part);
         let n = parts.len();
         let head = format!(
             "{}{}{}{}",
@@ -1057,7 +1105,7 @@ impl<'a> Work<'a> {
             block("needs", &numbered(&self.plan.needs))
         );
         let mut sweep = Sweep::default();
-        for (k, (_, rows)) in parts.into_iter().enumerate() {
+        for (k, rows) in parts.into_iter().enumerate() {
             let prefix = format!("{head}<files part=\"{} of {n}\">", k + 1);
             sweep
                 .waiting
@@ -1100,12 +1148,7 @@ impl<'a> Work<'a> {
     }
 
     fn apply_grades(&mut self, graded: Graded, sweep: &mut Sweep<'a>) {
-        if !graded.inspect.is_empty() {
-            let expand = graded.inspect.into_iter().collect();
-            sweep
-                .waiting
-                .extend(self.sweep(false, Some(&expand)).waiting);
-        }
+        sweep.inspect.extend(graded.inspect);
         self.unassessed
             .extend(graded.unassessed.into_iter().flatten());
         for grading::Nomination {
@@ -1129,7 +1172,7 @@ impl<'a> Work<'a> {
             if selected.is_empty() {
                 selected.extend(self.best_passage(section));
             }
-            for i in selected {
+            for i in self.with_contracts(selected) {
                 let c = self.claimed.entry(i).or_default();
                 c.origin = Origin::Initial;
                 c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
@@ -1145,7 +1188,8 @@ impl<'a> Work<'a> {
             let Some(&card) = self.by_file.get(&f.file) else {
                 continue;
             };
-            for i in self.parts_at(card, Some((f.line_start, f.line_end))) {
+            let parts = self.parts_at(card, Some((f.line_start, f.line_end)));
+            for i in self.with_contracts(parts) {
                 let c = self.claimed.entry(i).or_default();
                 c.rank = Some(c.rank.map_or(rank, |r| r.min(rank)));
                 hit.insert(i);
@@ -1233,6 +1277,12 @@ impl<'a> Work<'a> {
         let mut readers = 0;
         let mut running: FuturesUnordered<BoxFuture<'a, Step>> = FuturesUnordered::new();
         loop {
+            // Search hits and direct nominations can start immediately. Once paths
+            // are graded, pack all requested outlines once instead of paying for
+            // a new partial request and a new copy of the plan per path batch.
+            if !sweep.inspect.is_empty() && sweep.waiting.is_empty() && sweep.running.is_empty() {
+                sweep = self.sweep(false, Some(&sweep.inspect));
+            }
             // Once every independent nomination has had first choice of
             // searches, verify outstanding requests alongside other reads.
             if !deferred.is_empty()
@@ -1348,11 +1398,13 @@ impl<'a> Work<'a> {
                     }
                     progress(Phase::Reading { files: files.len() });
                     for c in claims {
-                        if let Some(i) = self.check(c, &pile, &texts)
+                        if let Some(range) = self.check(c, &pile, &texts)
                             && twice
                             && !second
                         {
-                            *essential.entry(i).or_default() += 1;
+                            for i in range {
+                                *essential.entry(i).or_default() += 1;
+                            }
                         }
                     }
                     let leads = self.file_lookups(&pile, &texts, leads);
@@ -1503,6 +1555,26 @@ impl<'a> Work<'a> {
     ) -> Vec<Lead> {
         let mut other = Vec::new();
         for lead in leads {
+            // A reader may use the displayed ID for a continuation. It is local
+            // to the submitted material, never a global file capability.
+            if let Some((id, span)) = lead.look_for.split_once(':')
+                && let Ok(id) = id.trim().parse::<usize>()
+                && span.starts_with(|c: char| c.is_ascii_digit())
+            {
+                if let Some(i) = id.checked_sub(1).filter(|i| pile.contains(i)) {
+                    let path = self.name(self.map[i].card);
+                    other.push(Lead {
+                        look_for: format!("{path}:{span}"),
+                        why: lead.why,
+                    });
+                } else {
+                    self.coverage.index_notes.push(format!(
+                        "Unverified follow-up: {} ({}).",
+                        lead.look_for, lead.why
+                    ));
+                }
+                continue;
+            }
             let Some((id, term)) = lead
                 .look_for
                 .split_once('#')
@@ -1617,11 +1689,12 @@ impl<'a> Work<'a> {
         } else {
             // An unqualified file name is a request to locate the definition.
             // It is not a request for the entire file.
-            at.extend(self.best_passage(direct));
+            at.extend(self.with_contracts(self.best_passage(direct)));
         }
         for f in hits {
             if let Some(&card) = self.by_file.get(&f.file) {
-                at.extend(self.parts_at(card, Some((f.line_start, f.line_end))));
+                let parts = self.parts_at(card, Some((f.line_start, f.line_end)));
+                at.extend(self.with_contracts(parts));
             }
         }
         if at.is_empty() {
@@ -1637,7 +1710,14 @@ impl<'a> Work<'a> {
             });
             c.origin = c.origin.min(origin);
             c.grade = Some(c.grade.map_or(1, |g| g.min(1)));
-            c.why.push(format!("- {}: {}", lead.look_for, lead.why));
+            // Repeated hits in a file share the same question. The exact
+            // locations are already on the passages in the reader's input.
+            let target = lead
+                .look_for
+                .rsplit_once(':')
+                .filter(|(_, tail)| tail.starts_with(|c: char| c.is_ascii_digit()))
+                .map_or(lead.look_for.as_str(), |(path, _)| path);
+            c.why.push(format!("- {target}: {}", lead.why));
         }
         self.note_found(hits);
     }
@@ -1698,28 +1778,31 @@ impl<'a> Work<'a> {
     /// What is known about these parts, for the reader of the second look.
     fn reported_in(&self, pile: &[usize]) -> String {
         let mut out = String::new();
-        for &i in pile {
-            let (card, p) = (self.map[i].card, self.part(i));
-            for f in &self.facts {
-                if f.file == self.cards[card].file
-                    && (p.first_line..=p.last_line).contains(&f.line_start)
-                {
-                    let at = format!("{}:{}-{}", self.name(card), f.line_start, f.line_end);
-                    out.push_str(&format!("{at} {}\n", f.text));
-                }
+        for f in &self.facts {
+            let Some(&card) = self.by_file.get(&f.file) else {
+                continue;
+            };
+            if pile.iter().any(|&i| {
+                self.map[i].card == card
+                    && self.part(i).first_line <= f.line_end
+                    && f.line_start <= self.part(i).last_line
+            }) {
+                let at = format!("{}:{}-{}", self.name(card), f.line_start, f.line_end);
+                out.push_str(&format!("{at} {}\n", f.text));
             }
         }
         out
     }
 
     /// A claim becomes a fact when its words are in the file it names, at the place they stand.
-    /// Returns the part it is in when the fact is new and essential.
+    /// Return every unit covered by an essential fact. The quote can fall in a
+    /// different unit from the condition, its exception, or the resulting action.
     fn check(
         &mut self,
         c: Claim,
         pile: &[usize],
         texts: &HashMap<FileId, FileText>,
-    ) -> Option<usize> {
+    ) -> Option<std::ops::Range<usize>> {
         let place = c
             .file
             .checked_sub(1)
@@ -1755,25 +1838,31 @@ impl<'a> Work<'a> {
             Some((x, y)) if span.contains(&x) && span.contains(&y) && x <= a && b <= y => (x, y),
             _ => (a, b),
         };
+        let first = self.starts[card];
         let card = &self.cards[card];
-        let same = |f: &Fact| {
-            f.file == card.file
-                && f.line_start <= line_end
-                && line_start <= f.line_end
-                && (f.quote == c.quote || f.text == c.text)
+        let verify = || {
+            let from = card.parts.partition_point(|p| p.last_line < line_start);
+            let to = card.parts.partition_point(|p| p.first_line <= line_end);
+            first + from..first + to
         };
-        if self.facts.iter().any(same) {
-            return None;
+        // One quote can support several different facts. Keep both explanations.
+        if let Some(old) = self.facts.iter_mut().find(|f| {
+            f.file == card.file
+                && f.line_start == line_start
+                && f.line_end == line_end
+                && f.quote == c.quote
+                && f.text == c.text
+        }) {
+            for need in c.needs {
+                if !old.needs.contains(&need) {
+                    old.needs.push(need);
+                }
+            }
+            let promote = c.essential && !old.essential;
+            old.essential |= c.essential;
+            return promote.then(verify);
         }
-        let part = c
-            .essential
-            .then(|| {
-                pile.iter().copied().find(|&i| {
-                    self.cards[self.map[i].card].file == card.file
-                        && (self.part(i).first_line..=self.part(i).last_line).contains(&a)
-                })
-            })
-            .flatten();
+        let part = c.essential.then(verify);
         self.facts.push(Fact {
             n: 0,
             file: card.file,

@@ -17,10 +17,19 @@ const MAX_PARSE_BYTES: usize = 1 << 20;
 /// Syntax nodes looked at per file: bounds the work on generated code.
 const MAX_NODES: usize = 60_000;
 
+/// Inclusive, original file line numbers of a callable and any immediately
+/// preceding documentation. A declaration can span multiple map sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declaration {
+    pub first_line: u32,
+    pub last_line: u32,
+    pub docs: Option<(u32, u32)>,
+}
+
 /// A file with extension `ext` as parts of at most `max_chars` characters (with line numbers),
 /// cut between lines, each described in at most `max_outline` characters.
 pub fn parts(ext: &str, file: &FileText, max_chars: usize, max_outline: usize) -> Vec<Part> {
-    sections(ext, file, max_chars, max_outline, false)
+    sections(ext, file, max_chars, max_outline, false).0
 }
 
 fn sections(
@@ -29,7 +38,7 @@ fn sections(
     max_chars: usize,
     max_outline: usize,
     numbered: bool,
-) -> Vec<Part> {
+) -> (Vec<Part>, Vec<Declaration>) {
     let mut out: Vec<Part> = Vec::new();
     for (n, line) in &file.lines {
         let len = line.chars().count() + 7;
@@ -54,8 +63,9 @@ fn sections(
         .collect::<Vec<_>>()
         .join("\n");
     // Names carry the row in `text`; blank stretches are missing there, so map rows to numbers.
+    let mut declarations = Vec::new();
     let names: Vec<(u32, String)> = match ContentKind::from_extension(ext) {
-        ContentKind::Code(lang) => code_names(lang, &text),
+        ContentKind::Code(lang) => code_names(lang, &text, file, &mut declarations),
         ContentKind::Markdown => headings(&text),
         ContentKind::PlainText => Vec::new(),
     }
@@ -87,7 +97,7 @@ fn sections(
             p.outline = opening_words(start, max_outline);
         }
     }
-    out
+    (out, declarations)
 }
 
 /// Split each map entry into small, disjoint reading units without adding more
@@ -107,12 +117,25 @@ pub fn aligned_passages(
     summary: usize,
     chunks: impl Iterator<Item = (u32, u32)>,
 ) -> Vec<Part> {
+    aligned_with_declarations(ext, file, section, summary, chunks).0
+}
+
+/// Return the same passage map and, from the same parse, the callable ranges
+/// in source order. Locating a passage never depends on a successful parse.
+pub fn aligned_with_declarations(
+    ext: &str,
+    file: &FileText,
+    section: usize,
+    summary: usize,
+    chunks: impl Iterator<Item = (u32, u32)>,
+) -> (Vec<Part>, Vec<Declaration>) {
     const PASSAGE: usize = 720;
     let cuts: std::collections::HashSet<_> =
         chunks.flat_map(|(a, b)| [a, b.saturating_add(1)]).collect();
     let mut lines = file.lines.iter().peekable();
     let mut out: Vec<Part> = Vec::new();
-    for group in sections(ext, file, section, summary, true) {
+    let (groups, declarations) = sections(ext, file, section, summary, true);
+    for group in groups {
         let mut first = true;
         while let Some((n, line)) = lines.next_if(|(n, _)| *n <= group.last_line) {
             let chars = line.chars().count() + 7;
@@ -139,7 +162,7 @@ pub fn aligned_passages(
             }
         }
     }
-    out
+    (out, declarations)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -210,7 +233,12 @@ fn headings(text: &str) -> Vec<(usize, String)> {
 
 /// Defined names with their row, outermost first (breadth first), each once. Function bodies are
 /// not entered, so locals never show; methods and fields follow the types that hold them.
-fn code_names(lang: CodeLang, text: &str) -> Vec<(usize, String)> {
+fn code_names(
+    lang: CodeLang,
+    text: &str,
+    file: &FileText,
+    declarations: &mut Vec<Declaration>,
+) -> Vec<(usize, String)> {
     let mut end = text.len().min(MAX_PARSE_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -241,6 +269,9 @@ fn code_names(lang: CodeLang, text: &str) -> Vec<(usize, String)> {
                 out.push((node.start_position().row, name));
             }
             if is_callable(node.kind()) {
+                if let Some(d) = declaration(node, src, file) {
+                    declarations.push(d);
+                }
                 continue;
             }
             let mut cur = node.walk();
@@ -248,7 +279,56 @@ fn code_names(lang: CodeLang, text: &str) -> Vec<(usize, String)> {
         }
         level = next;
     }
+    declarations.sort_unstable_by_key(|d| (d.first_line, d.last_line));
+    declarations.dedup();
     out
+}
+
+/// End positions are exclusive. Some grammars include the trailing newline
+/// in a line comment, so its end can point to the following declaration.
+fn last_row(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    end.row.saturating_sub(usize::from(end.column == 0))
+}
+
+fn declaration(mut node: Node<'_>, src: &str, file: &FileText) -> Option<Declaration> {
+    // A type signature or an incomplete body at the parse limit has no reliable end.
+    if node.child_by_field_name("body")?.is_missing() || node.has_error() {
+        return None;
+    }
+    // In e.g. `export const run = () => ...`, the documentation belongs to
+    // the export. Don't absorb sibling variables from a shared declaration.
+    while let Some(parent) = node.parent() {
+        match parent.kind() {
+            "variable_declarator" | "export_statement" | "decorated_definition" => {}
+            "lexical_declaration" | "variable_declaration" if parent.named_child_count() == 1 => {}
+            _ => break,
+        }
+        node = parent;
+    }
+    let line = |row: usize| file.lines.get(row).map(|l| l.0);
+    let first_line = line(node.start_position().row)?;
+    let last_line = line(last_row(node))?;
+    let mut start = first_line;
+    while let Some(comment) = node.prev_named_sibling() {
+        if !comment.kind().ends_with("comment")
+            || line(last_row(comment)).and_then(|n| n.checked_add(1)) != Some(start)
+        {
+            break;
+        }
+        // A trailing comment belongs to the code on its own line.
+        let prefix = &src[..comment.start_byte()];
+        if !prefix.rsplit('\n').next()?.trim().is_empty() {
+            break;
+        }
+        start = line(comment.start_position().row)?;
+        node = comment;
+    }
+    Some(Declaration {
+        first_line,
+        last_line,
+        docs: (start < first_line).then(|| (start, first_line - 1)),
+    })
 }
 
 /// Grammar node kinds that introduce a name. Every grammar in use names them by these endings.
@@ -356,6 +436,87 @@ mod tests {
     }
 
     #[test]
+    fn exported_declaration_spans_disjoint_passages_and_preserves_index_lines() {
+        let src = FileText {
+            lines: vec![
+                (15, "// Detached".into()),
+                (20, "/** Save only with permission".into()),
+                (21, " * or an explicit request. */".into()),
+                (22, "export async function save(ok, asked) {".into()),
+                (25, "  if (!ok && !asked) return false;".into()),
+                (29, "  return true;".into()),
+                (30, "}".into()),
+            ],
+        };
+        let chunks = [(15, 21), (22, 22), (22, 25), (29, 30)];
+        let (units, declarations) =
+            aligned_with_declarations("js", &src, 70, 40, chunks.into_iter());
+        assert_eq!(
+            declarations,
+            [Declaration {
+                first_line: 22,
+                last_line: 30,
+                docs: Some((20, 21)),
+            }]
+        );
+        assert!(
+            units
+                .iter()
+                .any(|p| (p.first_line, p.last_line) == (22, 22))
+        );
+        assert_eq!(units.last().unwrap().last_line, 30);
+    }
+
+    #[test]
+    fn inline_and_detached_comments_stay_with_their_own_code() {
+        let src = file(
+            "const old = 1; // old\n// first\n// second\nexport const run = () => {\n  return old;\n};\n// detached\n\nfunction stop() {}",
+        );
+        let (_, declarations) =
+            aligned_with_declarations("ts", &src, 2000, 200, std::iter::empty());
+        assert_eq!(
+            declarations,
+            [
+                Declaration {
+                    first_line: 4,
+                    last_line: 6,
+                    docs: Some((2, 3)),
+                },
+                Declaration {
+                    first_line: 9,
+                    last_line: 9,
+                    docs: None,
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_names_keep_both_bodies_and_text_has_no_declarations() {
+        let src =
+            file("impl A {\n    /// A's rule.\n    fn save() {}\n}\nimpl B {\n    fn save() {}\n}");
+        let (_, declarations) =
+            aligned_with_declarations("rs", &src, 2000, 200, std::iter::empty());
+        assert_eq!(
+            declarations,
+            [
+                Declaration {
+                    first_line: 3,
+                    last_line: 3,
+                    docs: Some((2, 2)),
+                },
+                Declaration {
+                    first_line: 6,
+                    last_line: 6,
+                    docs: None,
+                }
+            ]
+        );
+        let (_, docs) = aligned_with_declarations("txt", &src, 2000, 200, std::iter::empty());
+        assert!(docs.is_empty());
+    }
+
+    #[test]
     fn every_grammar_names_its_definitions() {
         for (ext, src, want) in [
             (
@@ -400,6 +561,9 @@ mod tests {
             ),
         ] {
             let o = outline(ext, src, 400);
+            let (_, declarations) =
+                aligned_with_declarations(ext, &file(src), 2000, 400, std::iter::empty());
+            assert!(!declarations.is_empty(), "{ext}: missing callable");
             for w in want {
                 assert!(o.split(", ").any(|n| n == w), "{ext}: {w} missing in {o:?}");
             }

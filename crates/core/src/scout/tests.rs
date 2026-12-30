@@ -150,6 +150,7 @@ fn shelf(files: &[(&str, &str)]) -> Shelf {
             folder: "repo".into(),
             path: format!("/w/repo/{path}"),
             rel_path: (*path).into(),
+            declarations: Vec::new(),
             parts: outline::parts(path.rsplit('.').next().unwrap_or(""), &t, PART, 200),
         });
         texts.insert(file, t);
@@ -1322,7 +1323,7 @@ async fn progressive_review_keeps_search_and_direct_and_expanded_picks_independe
     });
     m.sweep = Box::new(|map| {
         assert!(map.contains("1 src/status.rs 1-3 line"));
-        assert!(map.contains("2 src/unrelated.rs 1-1 add"));
+        assert!(map.contains("2 ./unrelated.rs 1-1 add"));
         assert!(!map.contains("docs/rules.md") && !map.contains("src/pause.rs"));
         Ok(r#"{"must":["1:2"]}"#.into())
     });
@@ -1353,7 +1354,7 @@ async fn uncertain_path_review_falls_back_to_all_affected_outlines() {
     m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
     m.paths = Box::new(|_| Ok(r#"{"must":[1],"inspect":[999]}"#.into()));
     m.sweep = Box::new(|map| {
-        assert!(map.contains("1 docs/rules.md ") && map.contains("4 src/unrelated.rs "));
+        assert!(map.contains("1 docs/rules.md ") && map.contains("4 ./unrelated.rs "));
         Ok(r#"{"likely":[4]}"#.into())
     });
     let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
@@ -1521,4 +1522,125 @@ async fn verification_can_finish_while_an_unrelated_follow_up_is_waiting() {
     .unwrap();
     assert_eq!(out.coverage.files_read, 4);
     assert!(out.coverage.not_read.is_empty());
+}
+
+#[tokio::test]
+async fn verify_all_parts_of_a_decision_even_when_the_quote_is_in_one_part() {
+    let mut s = shelf(&[(
+        "policy.txt",
+        "a shared condition\nonly if active\ndeny with the original message\n",
+    )]);
+    let file = s.cards[0].file;
+    s.cards[0].parts = outline::aligned_passages(
+        "txt",
+        &s.texts[&file],
+        20_000,
+        420,
+        [(1, 1), (2, 3)].into_iter(),
+    );
+    let mut m = Models::new(&[]);
+    m.sweep = Box::new(|_| Ok(r#"{"must":["1:1-3"]}"#.into()));
+    m.read = Box::new(|pile| {
+        if pile.contains("<already_reported>") {
+            assert!(pile.contains("1|a shared condition"));
+            assert!(pile.contains("3|deny with the original message"));
+            assert_eq!(pile.matches("May refuse").count(), 1);
+            return Ok(r#"{"facts":[{"f":1,"l":"1-2","q":"a shared condition","t":"The other branch allows inactive accounts.","n":[2]}]}"#.into());
+        }
+        Ok(r#"{"facts":[
+            {"f":1,"l":"1-2","q":"a shared condition","t":"May refuse","n":[1]},
+            {"f":1,"l":"1-2","q":"a shared condition","t":"May refuse","e":true,"n":[2]}]}"#
+            .into())
+    });
+    let out = run(&m, &cfg(), ask("check", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::READ).len(), 2);
+    assert_eq!(out.memory.facts.len(), 2);
+    assert!(
+        out.memory
+            .facts
+            .iter()
+            .any(|f| f.essential && f.needs == [1, 2])
+    );
+    assert!(out.missing.is_empty());
+}
+
+#[tokio::test]
+async fn a_numbered_continuation_stays_inside_its_readers_files() {
+    let mut s = shelf(&[
+        ("a.txt", "find this line\nother rules\nlast exception"),
+        ("b.txt", "private unrelated text"),
+    ]);
+    let file = s.cards[0].file;
+    s.cards[0].parts = outline::aligned_passages(
+        "txt",
+        &s.texts[&file],
+        20_000,
+        420,
+        [(1, 1), (2, 2), (3, 3)].into_iter(),
+    );
+    let mut m = Models::new(&[]);
+    m.read = Box::new(|pile| {
+        assert!(!pile.contains("private unrelated text"));
+        Ok(if pile.contains("find this line") {
+            r#"{"facts":[], "leads":[{"look_for":"1:3-3","why":"verify"},{"look_for":"4:1-1","why":"bad id"}]}"#
+        } else {
+            assert!(pile.contains("3|last exception"));
+            r#"{"facts":[]}"#
+        }.into())
+    });
+    let out = run(&m, &cfg(), ask("find this line", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_read, 1);
+    assert_eq!(m.requests(protocol::READ).len(), 2);
+    assert!(out.coverage.index_notes.iter().any(|n| n.contains("4:1-1")));
+    assert!(!s.asked.lock().unwrap().iter().any(|q| q.contains(':')));
+}
+
+#[tokio::test]
+async fn a_fragmented_export_gets_its_first_body_chunk_and_attached_documentation() {
+    let text = "function unrelated() {}\n\n/** An explicit request needs no card. */\nexport function check(member) {\n  if (member.asked) return true;\n  return member.confirmed;\n}\nfunction other() {}";
+    let mut s = shelf(&[("policy.js", text)]);
+    let file = s.cards[0].file;
+    (s.cards[0].parts, s.cards[0].declarations) = outline::aligned_with_declarations(
+        "js",
+        &s.texts[&file],
+        20_000,
+        420,
+        [(1, 2), (3, 3), (4, 4), (4, 5), (6, 7), (8, 8)].into_iter(),
+    );
+    s.focus = vec![
+        Focus {
+            file,
+            lines: (4, 4),
+            score: 0.9,
+        },
+        Focus {
+            file,
+            lines: (4, 5),
+            score: 0.5,
+        },
+    ];
+    for (pick, line) in [("1:4", "5|  if"), ("1:6-7", "6|  return")] {
+        let mut m = Models::new(&[]);
+        m.sweep = Box::new(move |_| Ok(format!(r#"{{"must":["{pick}"]}}"#)));
+        let result = run(&m, &cfg(), ask("inspect", Goal::Facts), &s)
+            .await
+            .unwrap();
+        let sent = m
+            .requests(protocol::READ)
+            .into_iter()
+            .map(|r| r.messages[1].content.clone())
+            .collect::<String>();
+        assert!(sent.contains(line), "{sent}");
+        assert_eq!(
+            sent.matches("explicit request needs no card").count(),
+            1,
+            "{sent}"
+        );
+        assert!(!sent.contains("function unrelated") && !sent.contains("function other"));
+        assert!(result.coverage.not_read.is_empty());
+    }
 }

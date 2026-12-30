@@ -18,7 +18,7 @@ use sr_catalog::repo::{files, folders, status};
 use sr_common::Result;
 use sr_common::error::Error;
 use sr_common::ids::{ContentHash, FileId, FolderId};
-use sr_core::scout::outline::aligned_passages;
+use sr_core::scout::outline::{Declaration, aligned_with_declarations};
 use sr_core::scout::{Card, FileText, Focus, Found, Library, Part};
 
 use crate::EngineHandle;
@@ -38,13 +38,14 @@ const MAX_OUTLINES: usize = 40_000;
 
 /// Content and extension: the extension picks the grammar.
 type OutlineKey = (ContentHash, String);
+type Outline = (Vec<Part>, Vec<Declaration>);
 
 /// Each file's lines on the map by content: a renamed or copied file keeps them.
 #[derive(Debug, Default)]
-pub(crate) struct Outlines(Mutex<HashMap<OutlineKey, Vec<Part>>>);
+pub(crate) struct Outlines(Mutex<HashMap<OutlineKey, Outline>>);
 
 impl Outlines {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<OutlineKey, Vec<Part>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<OutlineKey, Outline>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -124,7 +125,7 @@ impl ScopeLibrary {
                 let ext = exts.get(&id).map(|x| x.1.as_str()).unwrap_or_default();
                 (
                     id,
-                    aligned_passages(
+                    aligned_with_declarations(
                         ext,
                         &rebuild(&pieces),
                         PART_CHARS,
@@ -177,15 +178,17 @@ impl Library for ScopeLibrary {
             let mut cards = Vec::with_capacity(keys.len());
             for (folder_id, name, root, files) in listed {
                 for f in files {
+                    let (parts, declarations) = known
+                        .get(&(f.content_hash, f.ext))
+                        .cloned()
+                        .unwrap_or_default();
                     cards.push(Card {
                         file: f.file_id,
                         folder_id,
                         folder: name.clone(),
                         path: join_rel(&root, &f.rel_path).to_string_lossy().into_owned(),
-                        parts: known
-                            .get(&(f.content_hash, f.ext))
-                            .cloned()
-                            .unwrap_or_default(),
+                        parts,
+                        declarations,
                         rel_path: f.rel_path,
                     });
                 }
