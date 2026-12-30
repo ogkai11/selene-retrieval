@@ -87,6 +87,32 @@ struct Reader {
     warn: Option<Error>,
 }
 
+/// Codex normally includes the entire coding agent manual with each request.
+/// Use the same short writing instructions as Claude. Only this fixed application
+/// string goes on disk. Requests and file content stay on stdin.
+fn codex_args(
+    dir: &WorkDir,
+    model: &str,
+    user_config: bool,
+    effort: Option<Effort>,
+) -> Result<Vec<String>> {
+    use std::io::Write;
+    // The execution directory itself must be empty (Amendment 10.3).
+    let cwd = dir.path().join("run");
+    std::fs::create_dir(&cwd).map_err(|e| Error::new(ErrorCode::Internal).with_source(e))?;
+    let file = dir.path().join("writer.md");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut writer| writer.write_all(prompt::SYSTEM_PROMPT.as_bytes()))
+        .map_err(|e| Error::new(ErrorCode::Internal).with_source(e))?;
+    let mut args = codex::exec_args(model, &cwd.to_string_lossy(), user_config, effort);
+    let value = format!("model_instructions_file={}", file.display());
+    args.splice(..0, ["-c".into(), value]);
+    Ok(args)
+}
+
 fn tool_stop(kind: CliKind) -> Error {
     tracing::warn!(target: "sr_providers::cli", provider = kind.stem(), "the CLI reported a tool call; run stopped");
     Error::new(ErrorCode::ProviderRequest)
@@ -287,8 +313,8 @@ impl CliLlm {
             CliKind::Codex => {
                 // `-C` must name the folder; the run's own cwd is another empty folder.
                 let d = WorkDir::new()?;
-                let a = codex::exec_args(model, &d.path().to_string_lossy(), user_config, effort);
-                Ok((a, Some(d)))
+                let args = codex_args(&d, model, user_config, effort)?;
+                Ok((args, Some(d)))
             }
         }
     }
@@ -524,6 +550,23 @@ impl LlmProvider for CliLlm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_uses_only_static_instructions_and_cleans_up() {
+        let d = WorkDir::new().unwrap();
+        let file = d.path().join("writer.md");
+        let args = codex_args(&d, "gpt-6-luna", false, None).unwrap();
+        let cwd = &args[args.iter().position(|x| x == "-C").unwrap() + 1];
+        assert!(std::fs::read_dir(cwd).unwrap().next().is_none());
+        assert_eq!(args.last().unwrap(), "-");
+        assert!(args.contains(&format!("model_instructions_file={}", file.display())));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            prompt::SYSTEM_PROMPT
+        );
+        drop(d);
+        assert!(!file.exists());
+    }
 
     #[test]
     fn model_names_are_plain() {

@@ -30,9 +30,7 @@ use super::status::AuthInfo;
 use super::{CliKind, classify};
 use crate::llm::Effort;
 
-/// Our system prompt: one line of plain words (it travels as a command-line argument, also
-/// through `cmd.exe` for the npm shim, so no quotes, `%`, `^`, `&`, `|`, `<`, `>` or newlines).
-pub const SYSTEM_PROMPT: &str = "You are the writing model inside Selene Retrieval, a document search app on this computer. You have no tools and no files: everything you need is in the input. Follow the instructions in the input and reply with the requested output only.";
+pub use super::prompt::SYSTEM_PROMPT;
 
 /// The chat command line (without the executable). `effort` adds `--effort` (Claude Code 2.1 and
 /// newer; [`super::CliLlm`] drops it again when an older one doesn't know the option).

@@ -78,6 +78,7 @@ pub fn overrides() -> Vec<String> {
     for f in TOOL_FEATURES {
         c(format!("features.{f}=false"));
     }
+    c("features.skip_host_skill_discovery=true".into());
     c("mcp_servers={}".into());
     // Codex 0.178 rejects the old top-level include_*_tool overrides.
     // Both feature switches above apply to the lock probe and the actual call.

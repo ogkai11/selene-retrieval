@@ -7,6 +7,10 @@
 //! is unchanged; the CLI only writes text. Inside message text, our framing tags are defused
 //! (`<user>` → `&lt;user>`) so a document can't fake a turn.
 
+/// Our system prompt: one line of plain words (it travels as a command-line argument, also
+/// through `cmd.exe` for the npm shim, so no quotes, `%`, `^`, `&`, `|`, `<`, `>` or newlines).
+pub const SYSTEM_PROMPT: &str = "You are the writing model inside Selene Retrieval, a document search app on this computer. You have no tools and no files: everything you need is in the input. Follow the instructions in the input and reply with the requested output only.";
+
 use crate::llm::{ChatMessage, Role};
 
 const TAGS: &[&str] = &["instructions", "conversation", "user", "assistant"];
