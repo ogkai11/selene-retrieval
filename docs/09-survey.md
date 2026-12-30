@@ -130,6 +130,20 @@ Limits of the measurement: **the engine was tuned on these same ten tasks** (§3
 
 The earlier readers' checked facts covered 125 of 127 essential and 545 of 598 needed places. In a local check, the saved nominations for those ten tasks overlapped 126 essential and 568 needed places. Splitting those same ranges into the new units and adding local hybrid hits overlapped 126 and 572. This used the ten original requests and the three available saved plans, 103 local queries in total, with a median query time of 21.8 ms on the Windows PC. The check counted a place if any of its lines overlapped. It treats earlier nominations as explicit line ranges. It does not measure new grading, automatic placement of unlocated nominations, or the checked facts of new readers. It cannot establish that coverage held. Fresh tasks and a comparison of work completed with each prompt remain open.
 
+### One large-folder check, 2026-12-30
+
+Two extension inputs used the same project with 4,542 files on the survey map. The earlier input was a 9,375-character re-enhancement. The later one was the original 833-character request. These observations cannot isolate the effect of the service change.
+
+| Measure | Earlier service | Revised service |
+|---|---:|---:|
+| Total, including extension | 207.1 s | 121.1 s |
+| Service only | 163.2 s | 88.7 s |
+| Input tokens, including extension | about 800,000 (estimate) | 1,202,318 |
+| Files with completed reads | 46 | 560 (479 in part) |
+| Checked facts | 633 | 1,035 |
+
+An intermediate version was cancelled after about six minutes and 515 grading or reading calls. That version opened every unit of a nominated map section and allowed follow-ups to start further investigations. The revised version locates nominations within files and follows leads one hop. Its service used 1,139,183 input tokens. Its final writer received all 1,035 facts, five unread locations and the notes. No reader timed out. Elapsed time was lower in this example, but input usage exceeded the earlier estimate. Neither the number of facts nor the time establishes recall.
+
 ## 6. Limits
 
 - Duration and usage depend on the scope, the selections and the provider. Quick answers and `context_search` remain available.
