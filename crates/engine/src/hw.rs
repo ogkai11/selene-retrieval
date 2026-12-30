@@ -98,6 +98,8 @@ mod tests {
         let dir = std::env::temp_dir();
         let (hw, d) = decide(&SystemProbe, &dir);
         assert!(hw.total_ram >= GIB && hw.physical_cores >= 1 && hw.free_disk > 0);
+        let free = crate::win::free_ram().unwrap_or(0);
+        assert!(free > 0 && free <= hw.total_ram + GIB, "free {free}");
         assert!(hw.gpus.is_empty());
         assert_eq!(d.ep, EpPlan::Cpu);
     }

@@ -370,6 +370,45 @@ fn chunk_text_round_trips_and_hydrates() {
     );
 }
 
+/// The survey's map and whole texts (Amendment 19): current versions only, in path order.
+#[test]
+fn indexed_files_and_their_whole_text() {
+    let fx = setup();
+    let folder = add_folder(&fx.cat, fx.collection, &fx.root("m"));
+    let other = add_folder(&fx.cat, fx.collection, &fx.root("n"));
+    let b = add_file(&fx.cat, folder, "src/b.rs", 1);
+    let a = add_file(&fx.cat, folder, "a.md", 2);
+    add_file(&fx.cat, folder, "not-read-yet.md", 3);
+    let elsewhere = add_file(&fx.cat, other, "x.md", 4);
+    t1(&fx.cat, b, "old one\nold two\nold three");
+    t1(&fx.cat, b, "fn main() {}\n// ünïcödé ✓");
+    t1(&fx.cat, a, "# Title");
+    t1(&fx.cat, elsewhere, "other folder");
+    let (files, pieces) = fx
+        .cat
+        .read(move |c| {
+            Ok((
+                chunks::indexed_files(c, folder)?,
+                chunks::file_pieces(c, b)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f.ext.as_str()))
+            .collect::<Vec<_>>(),
+        [("a.md", "md"), ("src/b.rs", "rs")]
+    );
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|p| (p.byte_start, p.line_start, p.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, 1, "fn main() {}"), (13, 2, "// ünïcödé ✓")]
+    );
+}
+
 // --------------------------------------------------------------------------------- mark and sweep
 
 #[test]

@@ -1,0 +1,3 @@
+If an important need has no fact, a lead matters, or two facts contradict each other, send the readers back ({left} more time(s) at most). Something may only be called missing after it was looked for under other names. If you would have to write "not seen", "not confirmed" or "check whether" about anything the files can tell, or a file listed as not read may hold the answer, send the readers there instead. Then reply with only this:
+<more>{"searches": ["by meaning, other words than before"], "exact": ["literal names"], "files": ["paths from the map or the facts to read"], "look_for": "what the readers should find now"}</more>
+Ask for everything at once. Don't ask for what is nice to know. If what matters is covered, write the result now.

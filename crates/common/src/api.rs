@@ -495,14 +495,66 @@ pub enum RequestKind {
 pub enum RequestPhase {
     /// Searching the folders.
     Searching,
-    /// "Reading your files…"
+    /// Survey (Amendment 19): every file of the scope is looked at on the map (`files`).
+    Looking,
+    /// Files are being read (`files` = how many, in a survey).
     ReadingFiles,
-    /// "Writing the answer…"
-    Writing,
-    /// "Searching again (round {n} of {max})…"
+    /// Survey: the lead checks what is missing, then writes.
+    Checking,
+    /// Survey: the readers go back for what is missing (`round` of `max`).
     SearchingAgain,
-    /// Enhance: the provider is improving the prompt.
+    /// The provider is writing the answer.
+    Writing,
+    /// The provider is improving the prompt.
     Improving,
+}
+
+/// One step of a running answer or prompt request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestStep {
+    pub phase: RequestPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+impl RequestStep {
+    pub const fn new(phase: RequestPhase) -> Self {
+        Self {
+            phase,
+            files: None,
+            round: None,
+            max: None,
+        }
+    }
+
+    /// The line people see while they wait (app pages 27 and 28, MCP progress).
+    pub fn line(&self, kind: RequestKind) -> String {
+        let answer = kind == RequestKind::Answer;
+        match (self.phase, self.files) {
+            (RequestPhase::Searching, _) => "Searching your files…".into(),
+            (RequestPhase::Looking, Some(n)) if n > 1 => format!("Looking at all {n} files…"),
+            (RequestPhase::Looking, _) => "Looking at your files…".into(),
+            (RequestPhase::ReadingFiles, Some(1)) => "Reading 1 file…".into(),
+            (RequestPhase::ReadingFiles, Some(n)) => format!("Reading {n} files…"),
+            (RequestPhase::ReadingFiles, None) => "Reading your files…".into(),
+            (RequestPhase::Checking, _) if answer => {
+                "Checking what's missing and writing the answer…".into()
+            }
+            (RequestPhase::Checking, _) => {
+                "Checking what's missing and writing your prompt…".into()
+            }
+            (RequestPhase::SearchingAgain, _) => match (self.round, self.max) {
+                (Some(r), Some(m)) => format!("Looking again for what's missing ({r} of {m})…"),
+                _ => "Looking again for what's missing…".into(),
+            },
+            (RequestPhase::Writing, _) => "Writing the answer…".into(),
+            (RequestPhase::Improving, _) => "Improving your prompt…".into(),
+        }
+    }
 }
 
 /// `request.progress` event payload.
@@ -510,11 +562,8 @@ pub enum RequestPhase {
 pub struct RequestProgress {
     pub request_id: String,
     pub kind: RequestKind,
-    pub phase: RequestPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub round: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max: Option<u32>,
+    #[serde(flatten)]
+    pub step: RequestStep,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1022,6 +1071,62 @@ mod tests {
             SkipReason::DataFile
         );
         assert!(!SkipReason::DataFile.retryable());
+    }
+
+    #[test]
+    fn progress_lines_are_plain_and_the_wire_shape_is_flat() {
+        let step = |phase, files| RequestStep {
+            files,
+            ..RequestStep::new(phase)
+        };
+        for (s, kind, line) in [
+            (
+                step(RequestPhase::Looking, Some(503)),
+                RequestKind::Enhance,
+                "Looking at all 503 files…",
+            ),
+            (
+                step(RequestPhase::Looking, Some(1)),
+                RequestKind::Answer,
+                "Looking at your files…",
+            ),
+            (
+                step(RequestPhase::ReadingFiles, Some(24)),
+                RequestKind::Answer,
+                "Reading 24 files…",
+            ),
+            (
+                step(RequestPhase::ReadingFiles, None),
+                RequestKind::Answer,
+                "Reading your files…",
+            ),
+            (
+                step(RequestPhase::Checking, None),
+                RequestKind::Enhance,
+                "Checking what's missing and writing your prompt…",
+            ),
+        ] {
+            assert_eq!(s.line(kind), line);
+        }
+        let p = RequestProgress {
+            request_id: "r1".into(),
+            kind: RequestKind::Answer,
+            step: RequestStep {
+                round: Some(1),
+                max: Some(2),
+                ..RequestStep::new(RequestPhase::SearchingAgain)
+            },
+        };
+        assert_eq!(
+            p.step.line(p.kind),
+            "Looking again for what's missing (1 of 2)…"
+        );
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"request_id": "r1", "kind": "answer", "phase": "searching_again", "round": 1, "max": 2})
+        );
+        assert_eq!(serde_json::from_value::<RequestProgress>(v).unwrap(), p);
     }
 
     #[test]

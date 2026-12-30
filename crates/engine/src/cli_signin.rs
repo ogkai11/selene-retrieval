@@ -255,6 +255,8 @@ impl EngineHandle {
             provider_id: spec.id.clone(),
             display_name: spec.display_name.clone(),
             model: s.provider.default_model.clone().unwrap_or_default(),
+            reader: spec.reader().to_string(),
+            parallel: crate::llm::cli_readers(crate::win::free_ram()),
             llm: Arc::new(llm),
         })
     }

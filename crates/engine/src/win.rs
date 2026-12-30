@@ -3,7 +3,7 @@
 //!
 //! Four read-only queries and one console attach, each a single documented call with a
 //! caller-owned, correctly sized buffer:
-//! * [`total_ram`] — `GlobalMemoryStatusEx`.
+//! * [`total_ram`], [`free_ram`] — `GlobalMemoryStatusEx`.
 //! * [`physical_cores`] — `GetLogicalProcessorInformationEx(RelationProcessorCore)`.
 //! * [`free_disk`] — `GetDiskFreeSpaceExW` (the data-dir volume; tier detection).
 //! * [`file_identity`] — `GetFileInformationByHandleEx(FileIdInfo)` (128-bit NTFS id + volume
@@ -37,6 +37,14 @@ mod imp {
     };
 
     pub fn total_ram() -> Option<u64> {
+        memory().map(|m| m.ullTotalPhys)
+    }
+
+    pub fn free_ram() -> Option<u64> {
+        memory().map(|m| m.ullAvailPhys)
+    }
+
+    fn memory() -> Option<MEMORYSTATUSEX> {
         let mut m = MEMORYSTATUSEX {
             dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).ok()?,
             dwMemoryLoad: 0,
@@ -50,7 +58,7 @@ mod imp {
         };
         // SAFETY: `m` is a valid, writable MEMORYSTATUSEX with dwLength set as the API requires.
         let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
-        (ok != 0).then_some(m.ullTotalPhys)
+        (ok != 0).then_some(m)
     }
 
     pub fn physical_cores() -> Option<u32> {
@@ -295,8 +303,21 @@ mod imp {
             .and_then(|n| u32::try_from(n).ok().filter(|n| *n > 0))
     }
 
+    /// The share of memory the system counts as free (what `memory_pressure` prints).
+    #[cfg(target_os = "macos")]
+    pub fn free_ram() -> Option<u64> {
+        let percent = sysctl::<libc::c_int>(c"kern.memorystatus_level")?;
+        let percent = u64::try_from(percent).ok().filter(|p| *p <= 100)?;
+        Some(total_ram()? / 100 * percent)
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub fn total_ram() -> Option<u64> {
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn free_ram() -> Option<u64> {
         None
     }
 
@@ -480,6 +501,11 @@ pub fn total_ram() -> Option<u64> {
     imp::total_ram()
 }
 
+/// Physical memory nobody needs right now, in bytes.
+pub fn free_ram() -> Option<u64> {
+    imp::free_ram()
+}
+
 /// Physical cores (not logical processors).
 pub fn physical_cores() -> Option<u32> {
     imp::physical_cores()
@@ -508,6 +534,8 @@ mod tests {
     fn hardware_queries_return_plausible_values() {
         let ram = total_ram().unwrap_or(0);
         assert!(ram >= 1 << 30, "ram {ram}");
+        let free = free_ram().unwrap_or(0);
+        assert!(free > 0 && free < ram, "free {free} of {ram}");
         let cores = physical_cores().unwrap_or(0);
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         assert!(

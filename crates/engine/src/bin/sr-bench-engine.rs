@@ -14,7 +14,12 @@
 //!                 [--rerank-mode replace|rrf:<weight>] [--rerank-skip-lookups on|off]
 //!                 [--rerank-max-tokens <n>] [--first-stage search|answer]
 //!                 [--file-types documents|code|documents_and_code|all_text]
+//!                 [--ask prompt|answer|quick --provider <id> [--lead <model>] [--reader <model>]]
 //! ```
+//! `--ask` (Amendment 19, `eval/coverage`) sends each stdin line `{"id","prompt"}` to a real
+//! provider instead of ranking: `prompt` = the Prompt Enhancer, `answer` = a thorough answer,
+//! `quick` = a quick answer. The provider must be usable without a stored key (a sign-in CLI, or a local server). One JSON line per task: the text, `items`
+//! (path, lines, what), `missing`, `ms`, tokens and coverage.
 //! `--file-types` sets the corpus folder's file-type preset (default: the app default,
 //! documents and code) before indexing; on a reopened index a different value is applied as a
 //! settings change.
@@ -67,6 +72,11 @@ struct Args {
     rerank: bool,
     /// The corpus folder's file-type preset; `None` keeps the folder's (new folder: the default).
     file_types: Option<sr_common::config::FileTypesPreset>,
+    /// `eval/coverage`: what to ask a real provider for each line, and who.
+    ask: Option<String>,
+    provider: Option<String>,
+    lead: Option<String>,
+    reader: Option<String>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -146,8 +156,21 @@ fn parse() -> Result<Args, String> {
                     |_| "--file-types needs documents, code, documents_and_code or all_text",
                 )?);
             }
+            "--ask" => {
+                let v = val()?;
+                if !["prompt", "answer", "quick"].contains(&v.as_str()) {
+                    return Err("--ask needs prompt, answer or quick".into());
+                }
+                a.ask = Some(v);
+            }
+            "--provider" => a.provider = Some(val()?),
+            "--lead" => a.lead = Some(val()?),
+            "--reader" => a.reader = Some(val()?),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if a.ask.is_some() != a.provider.is_some() {
+        return Err("--ask and --provider go together".into());
     }
     a.index = index.ok_or("--index is required")?;
     if a.corpus_dir.is_none() == a.corpus_jsonl.is_none() {
@@ -441,6 +464,9 @@ async fn run(a: Args) -> Result<(), String> {
     }
     cfg.query = Some(q);
     cfg.rerank_max_tokens = a.rerank_max_tokens;
+    // Never the user's own keychain entries.
+    cfg.secrets = Some(Arc::new(sr_providers::MemorySecretStore::new()));
+    cfg.reader_model = a.reader.clone();
     let engine = Engine::start(cfg)
         .await
         .map_err(|e| format!("engine: {e}"))?;
@@ -502,6 +528,13 @@ async fn run(a: Args) -> Result<(), String> {
     if a.rerank {
         enable_reranker(&engine, a.verbose).await?;
     }
+    if let (Some(what), Some(provider)) = (&a.ask, &a.provider) {
+        let r = ask_provider(&engine, what, provider, a.lead.clone()).await;
+        tokio::time::timeout(Duration::from_secs(60), engine.drain())
+            .await
+            .ok();
+        return r;
+    }
     let strip_txt = a.corpus_jsonl.is_some();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -559,6 +592,108 @@ async fn run(a: Args) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(60), engine.drain())
         .await
         .ok();
+    Ok(())
+}
+
+/// `--ask`: one task per stdin line, one JSON line back.
+async fn ask_provider(
+    engine: &sr_engine::EngineHandle,
+    what: &str,
+    provider: &str,
+    lead: Option<String>,
+) -> Result<(), String> {
+    use sr_common::error::Purpose;
+    use sr_engine::answers::{AnswerArgs, EnhanceArgs, Report};
+    let err = |e: sr_common::error::Error| format!("{e}");
+    engine
+        .save_provider(sr_engine::llm::ProviderSave {
+            provider: provider.to_string(),
+            ..Default::default()
+        })
+        .await
+        .map_err(err)?;
+    engine.set_provider_model(lead).await.map_err(err)?;
+    for purpose in [Purpose::Answer, Purpose::Enhance, Purpose::Survey] {
+        engine
+            .consent_set(sr_engine::llm::ConsentSet {
+                provider: provider.to_string(),
+                purpose,
+                allowed: true,
+            })
+            .await
+            .map_err(err)?;
+    }
+    let never = tokio_util::sync::CancellationToken::new();
+    let lines: Vec<String> = std::io::stdin()
+        .lock()
+        .lines()
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    for line in lines.iter().filter(|l| !l.trim().is_empty()) {
+        let task: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        let id = task["id"].as_str().unwrap_or_default().to_string();
+        let text = task["prompt"].as_str().unwrap_or_default().to_string();
+        let t = Instant::now();
+        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = steps.clone();
+        let report: Report = Arc::new(move |s| {
+            if let Ok(mut v) = s2.lock() {
+                v.push(json!({"ms": t.elapsed().as_millis() as u64, "step": s}));
+            }
+        });
+        let out = match what {
+            "prompt" => engine
+                .enhance_prompt(
+                    EnhanceArgs {
+                        prompt: text,
+                        ..Default::default()
+                    },
+                    report,
+                    &never,
+                )
+                .await
+                .map(|o| {
+                    json!({
+                        "prompt": o.prompt, "questions": o.questions, "missing": o.missing,
+                        "items": o.places.iter().map(|p| json!({"path": p.rel_path,
+                            "line_start": p.line_start, "line_end": p.line_end, "what": p.text,
+                            "essential": p.essential})).collect::<Vec<_>>(),
+                        "coverage": o.coverage, "notes": o.notes, "spent": o.spent,
+                        "looked_at": o.looked_at,
+                        "input_tokens": o.spent.lead_input + o.spent.reader_input,
+                        "output_tokens": o.spent.lead_output + o.spent.reader_output,
+                    })
+                }),
+            _ => engine
+                .answer(
+                    AnswerArgs {
+                        question: text,
+                        thorough: Some(what == "answer"),
+                        ..Default::default()
+                    },
+                    report,
+                    &never,
+                )
+                .await
+                .map(|o| {
+                    json!({
+                        "prompt": o.text, "missing": o.missing,
+                        "items": o.sources.iter().filter(|s| o.citations.iter().any(|c| c.source == s.n))
+                            .map(|s| json!({"path": s.rel_path, "line_start": s.line_start,
+                                "line_end": s.line_end, "what": s.snippet})).collect::<Vec<_>>(),
+                        "coverage": o.coverage, "notes": o.notes,
+                        "input_tokens": o.input_tokens, "output_tokens": o.output_tokens,
+                    })
+                }),
+        };
+        let mut v = out.unwrap_or_else(|e| json!({ "error": e.to_string() }));
+        v["id"] = json!(id);
+        v["ms"] = json!(t.elapsed().as_millis() as u64);
+        v["steps"] = json!(steps.lock().map(|s| s.clone()).unwrap_or_default());
+        let mut o = std::io::stdout().lock();
+        writeln!(o, "{v}").map_err(|e| e.to_string())?;
+        o.flush().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

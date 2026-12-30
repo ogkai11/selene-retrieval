@@ -20,11 +20,10 @@ use sr_providers::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Replies from a script (last reply repeats); records every request; can fail every call.
+/// Replies from a script (last reply repeats); records every request.
 struct FakeLlm {
     replies: Mutex<Vec<String>>,
     seen: Mutex<Vec<ChatRequest>>,
-    fail: Option<ErrorCode>,
 }
 
 impl FakeLlm {
@@ -32,14 +31,6 @@ impl FakeLlm {
         Arc::new(Self {
             replies: Mutex::new(replies.iter().map(|s| (*s).to_string()).collect()),
             seen: Mutex::new(Vec::new()),
-            fail: None,
-        })
-    }
-    fn failing(code: ErrorCode) -> Arc<Self> {
-        Arc::new(Self {
-            replies: Mutex::new(Vec::new()),
-            seen: Mutex::new(Vec::new()),
-            fail: Some(code),
         })
     }
     fn prompts(&self) -> Vec<String> {
@@ -81,9 +72,6 @@ impl LlmProvider for FakeLlm {
                 return Err(Error::new(ErrorCode::Cancelled));
             }
             self.seen.lock().unwrap().push(req.clone());
-            if let Some(code) = self.fail {
-                return Err(Error::new(code));
-            }
             let mut r = self.replies.lock().unwrap();
             let text = if r.len() > 1 {
                 r.remove(0)
@@ -121,7 +109,7 @@ fn provider_id() -> String {
         .expect("an enabled key-based provider in the manifest")
 }
 
-fn noop() -> Arc<dyn Fn(sr_engine::answers::AnswerPhase) + Send + Sync> {
+fn noop() -> sr_engine::answers::Report {
     Arc::new(|_| {})
 }
 
@@ -148,7 +136,7 @@ async fn provider_lifecycle_tool_flags_consent_and_scoped_answers() {
     let p = Profile::new("answers1");
     let id = provider_id();
     let llm = FakeLlm::new(&[
-        r#"{"answer": "Seven daily copies and four weekly ones are kept [1].", "citations": [{"source": 1}], "enough": true}"#,
+        r#"{"answer": "Seven daily copies and four weekly ones are kept [1].", "citations": [{"source": 1}], "missing": []}"#,
     ]);
     let secrets = Arc::new(MemorySecretStore::new());
     let mut cfg = config(
@@ -321,27 +309,34 @@ async fn provider_lifecycle_tool_flags_consent_and_scoped_answers() {
     e.drain().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn enhance_prompt_grounds_the_request_and_falls_back_when_the_provider_does_not_answer() {
-    let t = tmp();
-    let data = t.path().join("d");
-    let dir = t.path().join("repo");
+/// A folder about a scheduler, a connected provider with this script, and no consent yet.
+async fn scheduler_repo(
+    t: &std::path::Path,
+    profile: &str,
+    replies: &[&str],
+) -> (sr_engine::EngineHandle, Arc<FakeLlm>, String) {
+    let data = t.join("d");
+    let dir = t.join("repo");
     write_files(
         &dir,
         &[
             (
-                "src/scheduler.rs",
-                "pub fn run_scheduler() {\n    // reconcile every hour\n}\n",
+                "docs/sync.md",
+                "# Sync\n\nThe scheduler reconciles folders every hour.",
             ),
             (
-                "docs/sync.md",
-                "The scheduler reconciles folders every hour.",
+                "src/scheduler.rs",
+                "pub fn run_scheduler() {\n    // reconcile every hour\n    sleep(HOUR);\n}\n",
+            ),
+            (
+                "src/unrelated.rs",
+                "pub fn invoice_total() -> u32 {\n    41 + 1\n}\n",
             ),
         ],
     );
-    let p = Profile::new("answers2");
+    let p = Profile::new(profile);
     let id = provider_id();
-    let llm = FakeLlm::failing(ErrorCode::Timeout);
+    let llm = FakeLlm::new(replies);
     let mut cfg = config(
         &data,
         ExtractSetup::Config(Box::new(worker_config(&data, &p))),
@@ -361,44 +356,249 @@ async fn enhance_prompt_grounds_the_request_and_falls_back_when_the_provider_doe
     .unwrap();
     e.add_folder(&dir.to_string_lossy(), None).await.unwrap();
     e.run_pending_jobs().await.unwrap();
+    (e, llm, id)
+}
+
+async fn allow(e: &sr_engine::EngineHandle, id: &str, purpose: &str, allowed: bool) {
+    e.rpc(
+        "consent.set",
+        json!({ "provider": id, "purpose": purpose, "allowed": allowed }),
+    )
+    .await
+    .unwrap();
+}
+
+const PLAN: &str = r#"{"intent": "Reconcile more often.", "needs": ["Where is the interval set?"], "searches": ["scheduler interval"], "exact": ["HOUR"]}"#;
+
+/// Amendment 19, over a real index: every file is read (a small folder needs no sweep), a fact
+/// counts only with words that are in the file, and the user's reply goes on from what is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rough_prompt_is_worked_out_from_every_file_and_goes_on_with_the_reply() {
+    let t = tmp();
+    // Map numbers follow the path order: 1 docs/sync.md, 2 src/scheduler.rs, 3 src/unrelated.rs.
+    let report = r#"{"facts": [
+        {"f": 2, "l": "3", "q": "sleep(HOUR);", "t": "The scheduler sleeps one hour.", "n": [1], "e": true},
+        {"f": 1, "l": "3", "q": "The scheduler reconciles folders every hour.", "t": "The document promises an hour.", "n": [1]},
+        {"f": 2, "l": "1", "q": "interval_minutes: u32", "t": "Invented.", "n": [1]}], "leads": []}"#;
+    let first = "<prompt>\nReconcile more often: change `src/scheduler.rs:3`.\n</prompt>\n<questions>[{\"question\": \"How often?\", \"options\": [\"10 min\", \"30 min\"], \"recommended\": 1}]</questions>\n<missing>[{\"what\": \"an interval setting\", \"looked_for\": \"interval\"}]</missing>";
+    let second = "<prompt>\nEvery 10 minutes: change `src/scheduler.rs:3`.\n</prompt>";
+    // The scheduler holds something essential, so a second reader goes over it once more.
+    let nothing = r#"{"facts": [], "leads": []}"#;
+    let replies = [PLAN, report, nothing, first, second];
+    let (e, llm, id) = scheduler_repo(t.path(), "survey1", &replies).await;
+    allow(&e, &id, "survey", true).await;
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let s2 = steps.clone();
     let out = e
         .enhance_prompt(
             EnhanceArgs {
                 prompt: "make the scheduler reconcile more often".into(),
-                memories: Some("- prefers small PRs\n- prefers small PRs".into()),
-                history: vec![sr_engine::answers::HistoryMessage {
-                    role: "user".into(),
-                    content: "we talked about sync".into(),
-                }],
                 ..EnhanceArgs::default()
             },
+            Arc::new(move |s| {
+                s2.lock()
+                    .unwrap()
+                    .push(s.line(sr_common::api::RequestKind::Enhance))
+            }),
             &CancellationToken::new(),
         )
         .await
         .unwrap();
-    // The provider "didn't respond": the heuristic fallback, grounded in the folder.
-    assert!(out.result.enhanced && out.result.fallback && !out.result.used_llm);
-    assert_eq!(out.result.fallback_code, Some(ErrorCode::Timeout));
-    assert!(
-        out.result.prompt.contains("**Relevant Files Found:**"),
-        "{}",
-        out.result.prompt
+    assert_eq!(
+        out.prompt,
+        "Reconcile more often: change `src/scheduler.rs:3`."
     );
-    assert!(!out.result.files.is_empty());
-    // The one request had the Selene layout, the de-duplicated memories and the file tree.
-    let seen = llm.seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].purpose, Purpose::Enhance);
-    assert_eq!(seen[0].temperature, Some(0.3));
-    assert_eq!(seen[0].max_tokens, Some(3000));
-    let user = &seen[0].messages[1].content;
-    assert!(user.contains(
-        "<composer_prompt>\nmake the scheduler reconcile more often\n</composer_prompt>"
-    ));
-    assert_eq!(user.matches("- prefers small PRs").count(), 1);
-    assert!(user.contains("[1] User: we talked about sync"));
-    assert!(user.contains("**Synced Folders:**"));
-    assert!(user.contains("<retrieved_context"));
+    assert_eq!(
+        (out.questions.len(), out.missing[0].what.as_str()),
+        (1, "an interval setting")
+    );
+    let places: Vec<(&str, u32, bool)> = out
+        .places
+        .iter()
+        .map(|p| (p.rel_path.as_str(), p.line_start, p.essential))
+        .collect();
+    assert_eq!(
+        places,
+        [("docs/sync.md", 3, false), ("src/scheduler.rs", 3, true)]
+    );
+    assert!(std::path::Path::new(&out.places[1].path).is_file());
+    let c = &out.coverage;
+    assert_eq!(
+        (c.files_in_scope, c.files_considered, c.files_read),
+        (3, 3, 3)
+    );
+    assert_eq!(
+        (c.facts, c.facts_refused),
+        (2, 1),
+        "invented words are refused"
+    );
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            "Looking at all 3 files…",
+            "Reading 3 files…",
+            "Checking what's missing and writing your prompt…"
+        ]
+    );
+    // The reader got the whole file with its line numbers, for the survey purpose.
+    {
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().map(|r| r.purpose).collect::<Vec<_>>(),
+            [
+                Purpose::Enhance,
+                Purpose::Survey,
+                Purpose::Survey,
+                Purpose::Enhance
+            ]
+        );
+        assert!(seen[1].messages[1].content.contains("3|    sleep(HOUR);"));
+        let again = &seen[2].messages[1].content;
+        assert!(
+            again.contains("sleeps one hour") && !again.contains("docs/sync.md"),
+            "{again}"
+        );
+    }
+
+    // The reply goes on: one call, with what was found and what the user said.
+    let go_on = |thread, client: Option<&str>| EnhanceArgs {
+        thread: Some(thread),
+        replies: vec![sr_engine::answers::Reply {
+            question: "How often?".into(),
+            answer: "10 min".into(),
+        }],
+        client_id: client.map(str::to_string),
+        ..EnhanceArgs::default()
+    };
+    let next = e
+        .enhance_prompt(go_on(out.thread, None), noop(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        next.prompt,
+        "Every 10 minutes: change `src/scheduler.rs:3`."
+    );
+    assert_ne!(next.thread, out.thread, "the earlier version stays");
+    {
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        let u = &seen[4].messages[1].content;
+        assert!(
+            u.contains("How often? → 10 min") && u.contains("sleeps one hour"),
+            "{u}"
+        );
+        assert!(u.contains("make the scheduler reconcile more often"), "{u}");
+    }
+    // Another app can't go on with this thread; neither can anyone with an unknown one.
+    for args in [
+        go_on(out.thread, Some("other-app")),
+        go_on(sr_common::ids::ThreadId::new(), None),
+    ] {
+        let err = e
+            .enhance_prompt(args, noop(), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+    }
+    e.drain().await;
+}
+
+/// Whole files and the file list need their own yes. Without it only matching passages leave,
+/// the result says so, and a "Don't allow" is asked for once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_survey_consent_only_passages_are_used_and_it_is_asked_once() {
+    let t = tmp();
+    let answer = "<answer>It sleeps an hour [1].</answer>\n<missing>[]</missing>";
+    let (e, llm, id) = scheduler_repo(
+        t.path(),
+        "survey2",
+        &[PLAN, answer, PLAN, answer, PLAN, answer],
+    )
+    .await;
+    allow(&e, &id, "answer", true).await;
+    allow(&e, &id, "enhance", true).await;
+    let ask = || AnswerArgs {
+        question: "how often does the scheduler reconcile?".into(),
+        thorough: Some(true),
+        ..AnswerArgs::default()
+    };
+    let needed = |e: &sr_engine::EngineHandle| e.status().value.consent_needed.map(|n| n.purpose);
+    let out = e
+        .answer(ask(), noop(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(needed(&e), Some(Purpose::Survey), "the app is asked");
+    assert_eq!(out.text, "It sleeps an hour [1].");
+    assert_eq!(out.citations.len(), 1);
+    assert_eq!(out.notes, [sr_engine::answers::NARROW_NOTE]);
+    assert_eq!(out.coverage.as_ref().unwrap().files_considered, 0);
+    let prompts = llm.prompts().join("\n");
+    assert!(
+        !prompts.contains("invoice_total"),
+        "a file no search found never leaves"
+    );
+    assert!(
+        llm.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.purpose == Purpose::Answer),
+        "nothing is sent as a survey"
+    );
+    // "Don't allow": the next thorough answer works the same and asks nobody.
+    allow(&e, &id, "survey", false).await;
+    assert_eq!(needed(&e), None);
+    e.answer(ask(), noop(), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(needed(&e), None);
+    // Changed their mind in the app: from now on every file is read.
+    allow(&e, &id, "survey", true).await;
+    llm.seen.lock().unwrap().clear();
+    let _ = e.answer(ask(), noop(), &CancellationToken::new()).await;
+    assert!(
+        llm.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.purpose == Purpose::Survey)
+    );
+    e.drain().await;
+}
+
+/// The silent half of a retrieval miss: a folder that is paused or has files the index can't
+/// read says so with every result built on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_name_what_the_index_cannot_see() {
+    let t = tmp();
+    let quick = r#"{"answer": "Every hour [1].", "citations": [{"source": 1}], "missing": ["who decided the hour"]}"#;
+    let (e, _llm, id) = scheduler_repo(t.path(), "survey3", &[quick]).await;
+    allow(&e, &id, "answer", true).await;
+    assert!(e.index_notes(None, true).await.unwrap().is_empty());
+    let folder = e.list_folders().await.unwrap()[0].folder_id;
+    e.pause_folder(folder).await.unwrap();
+    let notes = e.index_notes(None, false).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].starts_with("repo is paused:"), "{notes:?}");
+    let out = e
+        .answer(
+            AnswerArgs {
+                question: "how often does the scheduler reconcile folders?".into(),
+                ..AnswerArgs::default()
+            },
+            noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    // The quick answer hands on what the model found missing (it used to be dropped).
+    assert_eq!(out.missing[0].what, "who decided the hour");
+    assert_eq!(out.notes, notes);
+    assert!(
+        e.index_notes(Some(&[]), true).await.unwrap().is_empty(),
+        "only the asked folders"
+    );
     e.drain().await;
 }
 
@@ -512,7 +712,7 @@ async fn broad_question_reaches_the_core_file_within_the_budget() {
     let p = Profile::new("answers-broad");
     let id = provider_id();
     let llm = FakeLlm::new(&[
-        r#"{"answer": "The index is kept by the store [1].", "citations": [{"source": 1}], "enough": true}"#,
+        r#"{"answer": "The index is kept by the store [1].", "citations": [{"source": 1}], "missing": []}"#,
     ]);
     let mut cfg = config(
         &data,
@@ -693,7 +893,7 @@ async fn owner_question_gets_the_vector_store_and_a_query_path() {
     let p = Profile::new("answers-owner");
     let id = provider_id();
     let llm = FakeLlm::new(&[
-        r#"{"answer": "The vector store keeps the index [1].", "citations": [{"source": 1}], "enough": true}"#,
+        r#"{"answer": "The vector store keeps the index [1].", "citations": [{"source": 1}], "missing": []}"#,
     ]);
     let mut cfg = config(
         &data,

@@ -12,12 +12,18 @@
 //!   changes" is on (off by default, Amendment 16).
 //! * `add_folder` (`path`). Listed only when "Let connected apps ask to add folders" is on (off
 //!   by default, P1.2).
-//! * `context_answer` (M3-Q): `question`; `folderIds`; `maxSources` (the most passages the model
-//!   sees in total); `sources` (`cited` default | `all` | `none`); `debug`. Listed only when an AI
-//!   provider is connected **and** "Let connected apps ask for answers" is on (U17). Result:
-//!   `text` with `[n]` citations, `folders[]`, `sources[]` (one entry per cited source in order of
-//!   first citation, with its original `n` and the **cited** lines: `line_start`/`line_end`, or
-//!   `lines: ["a-b", …]` for several ranges), or `no_good_match` / `no_folders`.
+//! * `context_answer` (M3-Q): `question`; `folderIds`; `thorough` (look at every file, Amendment
+//!   19; default: the user's "Deeper answers" setting); `maxSources` (quick answers: the most
+//!   passages the model sees in total); `sources` (`cited` default | `all` | `none`); `debug`.
+//!   Listed only when an AI provider is connected **and** "Let connected apps ask for answers" is
+//!   on (U17). Result: `text` with `[n]` citations, `folders[]`, `sources[]` (one entry per cited
+//!   source in order of first citation, with its original `n` and the **cited** lines:
+//!   `line_start`/`line_end`, or `lines: ["a-b", …]` for several ranges), `missing[]` (what was
+//!   looked for and not found), `coverage` (one line, counted by the engine), or
+//!   `no_good_match` / `no_folders`. A thorough answer cites hundreds of places, so its
+//!   `sources[]` has one entry per file: `path` and `lines: {"n": "a-b", …}`.
+//! * `notes[]` on both: what the index can't see right now (a paused folder, files still
+//!   waiting). Only when there is something to say.
 //!
 //! **Output efficiency (docs/06).** `false` flags, empty lists, `null`s, scores and diagnostics
 //! (`provider`, `model`, `rounds`, `from_read`, `count`, `took_ms`, `score`, `scores`) are left
@@ -231,14 +237,16 @@ pub fn answer_definition() -> ToolDef {
     ToolDef {
         name: CONTEXT_ANSWER,
         title: "Answer from your files",
-        description: "Write a short answer to a question using only the user's indexed folders, with numbered citations \
-         ([1], [2]) that point to file paths and line ranges. Uses the user's AI provider (it may take up to a minute). \
-         If nothing in the folders matches, says so instead of guessing.",
+        description: "Get a cited answer from the user's indexed folders. Ask a question, or describe a task to learn everything \
+         one has to know and touch for it. A thorough answer looks at every file in the folders, reads the ones that matter in full, \
+         and returns the facts with file path and line range plus what was looked for and not found. Use it before exploring by hand: \
+         one call replaces dozens of searches and reads. It runs on the user's AI provider and usually takes one to three minutes.",
         schema: obj(
             json!({
-                "question": {"type": "string", "description": "The question, in the user's words."},
+                "question": {"type": "string", "description": "The whole question or task, with everything vague resolved from the conversation. Several questions in one call are fine."},
+                "thorough": {"type": "boolean", "description": "true: look at every file (best for tasks and 'find every place' questions). false: a quick answer from the best passages. Default: the user's setting."},
                 "folderIds": {"type": "array", "items": {"type": "string", "pattern": ULID}, "description": "Only use these folders (ids from list_folders)."},
-                "maxSources": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12, "description": "The most passages the answer may use in total."},
+                "maxSources": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12, "description": "Quick answers only: the most passages to use."},
                 "sources": {"type": "string", "enum": ["cited", "all", "none"], "default": "cited", "description": "Which sources to list: the cited ones, all passages used, or none."},
                 "debug": {"type": "boolean", "default": false, "description": "Include provider, model, rounds and every source (diagnosis only)."}
             }),
@@ -258,6 +266,8 @@ pub struct AnswerParams {
     pub folder_ids: Option<Vec<FolderId>>,
     #[serde(default, alias = "max_sources")]
     pub max_sources: Option<u32>,
+    #[serde(default)]
+    pub thorough: Option<bool>,
     #[serde(default)]
     pub sources: SourcesMode,
     #[serde(default)]
@@ -293,6 +303,7 @@ impl AnswerParams {
             question: self.question,
             folder_ids: self.folder_ids,
             max_sources: self.max_sources.map(|n| n.min(30)),
+            thorough: self.thorough,
             client_id: Some(client_id.to_string()),
         })
     }
@@ -364,10 +375,14 @@ impl FolderTable {
     /// never contains `:`, so the string parses unambiguously).
     fn loc(&self, id: &str, rel: &str, ranges: &[(u32, u32)]) -> String {
         let r: Vec<String> = ranges.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+        format!("{}:{}", self.file(id, rel), r.join(", "))
+    }
+
+    fn file(&self, id: &str, rel: &str) -> String {
         if self.multi() {
-            format!("{}:{rel}:{}", self.index(id), r.join(", "))
+            format!("{}:{rel}", self.index(id))
         } else {
-            format!("{rel}:{}", r.join(", "))
+            rel.to_string()
         }
     }
 
@@ -401,6 +416,37 @@ struct AnswerRow<'a> {
     src: &'a sr_engine::answers::SourceOut,
     ranges: Vec<(u32, u32)>,
     cited: bool,
+}
+
+/// The places of one file: `(n, lines)`.
+type FilePlaces<'a> = (&'a sr_engine::answers::SourceOut, Vec<(usize, String)>);
+
+/// A thorough answer's sources, one entry per file, files and places in order of first citation.
+fn by_file<'a>(rows: &[AnswerRow<'a>]) -> Vec<FilePlaces<'a>> {
+    let mut out: Vec<FilePlaces<'a>> = Vec::new();
+    let mut at: std::collections::HashMap<(Option<FolderId>, &str), usize> = Default::default();
+    for r in rows {
+        let i = *at
+            .entry((r.src.folder_id, r.src.rel_path.as_str()))
+            .or_insert_with(|| {
+                out.push((r.src, Vec::new()));
+                out.len() - 1
+            });
+        let lines: Vec<String> = r.ranges.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+        out[i].1.push((r.src.n, lines.join(", ")));
+    }
+    out
+}
+
+/// Names shown of a list that could be long.
+const NAMES: usize = 30;
+
+fn first_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = names.iter().take(NAMES).cloned().collect();
+    if names.len() > NAMES {
+        out.push(format!("and {} more", names.len() - NAMES));
+    }
+    out
 }
 
 fn source_folder_key(s: &sr_engine::answers::SourceOut) -> String {
@@ -477,7 +523,24 @@ pub fn answer_structured(
     }
     let rows = answer_rows(a, mode, debug);
     let t = answer_table(&rows);
-    if !rows.is_empty() {
+    if !rows.is_empty() && a.coverage.is_some() && mode == SourcesMode::Cited && !debug {
+        m.insert("folders".into(), t.json());
+        let sources: Vec<Value> = by_file(&rows)
+            .into_iter()
+            .map(|(s, places)| {
+                let mut e = Map::new();
+                e.insert("path".into(), json!(s.rel_path));
+                let lines: Map<String, Value> = places
+                    .into_iter()
+                    .map(|(n, l)| (n.to_string(), json!(l)))
+                    .collect();
+                e.insert("lines".into(), Value::Object(lines));
+                put_place(&mut e, &t, &source_folder_key(s), &[]);
+                Value::Object(e)
+            })
+            .collect();
+        m.insert("sources".into(), Value::Array(sources));
+    } else if !rows.is_empty() {
         m.insert("folders".into(), t.json());
         let sources: Vec<Value> = rows
             .iter()
@@ -515,6 +578,19 @@ pub fn answer_structured(
             .collect();
         m.insert("sources".into(), Value::Array(sources));
     }
+    if !a.missing.is_empty() || debug {
+        let missing: Vec<String> = a.missing.iter().map(missing_line).collect();
+        m.insert("missing".into(), json!(missing));
+    }
+    if let Some(c) = &a.coverage {
+        m.insert("coverage".into(), json!(coverage_line(c)));
+        if !c.not_read.is_empty() {
+            m.insert("not_read".into(), json!(first_names(&c.not_read)));
+        }
+    }
+    if !a.notes.is_empty() || debug {
+        m.insert("notes".into(), json!(a.notes));
+    }
     if a.no_good_match || debug {
         m.insert("no_good_match".into(), json!(a.no_good_match));
     }
@@ -551,15 +627,28 @@ pub fn answer_text(
     if a.no_good_match {
         let q: String = question.trim().chars().take(120).collect();
         return format!(
-            "Nothing closely matched \u{201c}{q}\u{201d} in the user's folders, so there is nothing to answer from."
+            "Nothing closely matched \u{201c}{q}\u{201d} in the user's folders, so there is nothing to answer from.{}",
+            notes_text(&a.notes)
         );
     }
     let mut t = a.text.trim().to_string();
+    if !a.missing.is_empty() {
+        t.push_str("\n\nNot found:");
+        for x in &a.missing {
+            t.push_str(&format!("\n- {}", missing_line(x)));
+        }
+    }
     let rows = answer_rows(a, mode, false);
     if !rows.is_empty() {
         let table = answer_table(&rows);
         t.push_str(&format!("\n\nSources ({}):", table.heading()));
-        for r in &rows {
+        let grouped = a.coverage.is_some() && mode == SourcesMode::Cited;
+        for (s, places) in by_file(&rows).iter().filter(|_| grouped) {
+            let places: Vec<String> = places.iter().map(|(n, l)| format!("[{n}] {l}")).collect();
+            let file = table.file(&source_folder_key(s), &s.rel_path);
+            t.push_str(&format!("\n{file}: {}", places.join(", ")));
+        }
+        for r in rows.iter().filter(|_| !grouped) {
             let s = r.src;
             t.push_str(&format!(
                 "\n[{}] {}{}",
@@ -575,12 +664,68 @@ pub fn answer_text(
             }
         }
     }
+    if let Some(c) = &a.coverage {
+        t.push_str(&format!("\n\n{}", coverage_line(c)));
+        if !c.not_read.is_empty() {
+            t.push_str(&format!(
+                " Not read, although it may matter: {}.",
+                first_names(&c.not_read).join(", ")
+            ));
+        }
+    }
+    t.push_str(&notes_text(&a.notes));
     if let Some(p) = &a.provider {
         t.push_str(&format!(
             "\n\nWritten by {p} from the user's files. Check the sources."
         ));
     }
     t
+}
+
+/// "what (looked for: names, places)".
+fn missing_line(m: &sr_engine::answers::Missing) -> String {
+    if m.looked_for.trim().is_empty() {
+        m.what.clone()
+    } else {
+        format!("{} (looked for: {})", m.what, m.looked_for)
+    }
+}
+
+/// What a thorough answer looked at, in one line. Counted by the engine, not claimed by a model.
+fn coverage_line(c: &sr_engine::answers::Coverage) -> String {
+    if c.files_considered == 0 {
+        return format!(
+            "Looked at the passages {} searches found; {} files are in the folders.",
+            c.searches, c.files_in_scope
+        );
+    }
+    format!(
+        "Looked at {} of {} files, read {}{}, checked {} facts word for word.",
+        c.files_considered,
+        c.files_in_scope,
+        c.files_read,
+        if c.files_read_in_part > 0 {
+            format!(" ({} in part)", c.files_read_in_part)
+        } else {
+            String::new()
+        },
+        c.facts
+    )
+}
+
+/// `notes` lines after a result's text; empty when there are none.
+pub fn notes_text(notes: &[String]) -> String {
+    notes.iter().map(|n| format!("\n\nNote: {n}")).collect()
+}
+
+/// A structured result with `notes`, when there are any.
+pub fn with_notes(mut v: Value, notes: &[String]) -> Value {
+    if !notes.is_empty()
+        && let Value::Object(m) = &mut v
+    {
+        m.insert("notes".into(), json!(notes));
+    }
+    v
 }
 
 // ---------------------------------------------------------------------------- result shaping
@@ -703,13 +848,12 @@ pub fn folders_text(f: &[FolderInfo]) -> String {
     let mut t = String::new();
     for x in f {
         t.push_str(&format!(
-            "- {} ({}) id={} status={:?}, {} of {} files indexed{}\n",
+            "- {} ({}) id={}: {}, {} files searchable{}\n",
             x.name,
             x.path,
             x.folder_id,
-            x.status,
+            sr_engine::folder_words(x.status, x.files_indexed, x.files_total),
             x.files_indexed,
-            x.files_total,
             if x.files_skipped > 0 {
                 format!(", {} couldn't be read", x.files_skipped)
             } else {
@@ -943,17 +1087,98 @@ mod tests {
                     )
                 })
                 .collect(),
-            no_good_match: false,
-            no_folders: false,
             provider: Some("Ollama".into()),
             model: Some("stub-model".into()),
             rounds: 2,
             tool_steps: 1,
-            files_read: Vec::new(),
             structured: true,
             input_tokens: 10,
             output_tokens: 5,
+            ..sr_engine::answers::AnswerOutput::default()
         }
+    }
+
+    /// Amendment 19: what is missing, what was looked at and what the index can't see are part
+    /// of the result, in both forms; a result with nothing to say about them stays as short.
+    #[test]
+    fn gaps_coverage_and_notes_are_said() {
+        let mut a = d1();
+        a.missing = vec![
+            sr_engine::answers::Missing {
+                what: "a retry helper".into(),
+                looked_for: "retry, backoff".into(),
+            },
+            sr_engine::answers::Missing {
+                what: "the deadline".into(),
+                looked_for: String::new(),
+            },
+        ];
+        a.coverage = Some(sr_engine::answers::Coverage {
+            files_in_scope: 503,
+            files_considered: 503,
+            files_read: 61,
+            files_read_in_part: 2,
+            facts: 140,
+            not_read: vec!["big.log".into()],
+            ..Default::default()
+        });
+        a.notes = vec!["proj is paused: …".into()];
+        let v = answer_structured(&a, SourcesMode::Cited, false);
+        assert_eq!(
+            v["missing"],
+            json!([
+                "a retry helper (looked for: retry, backoff)",
+                "the deadline"
+            ])
+        );
+        let line =
+            "Looked at 503 of 503 files, read 61 (2 in part), checked 140 facts word for word.";
+        assert_eq!(v["coverage"], line);
+        assert_eq!(
+            (&v["not_read"], &v["notes"]),
+            (&json!(["big.log"]), &json!(["proj is paused: …"]))
+        );
+        let t = answer_text(&a, "q", SourcesMode::Cited);
+        assert!(
+            t.contains(
+                "\n\nNot found:\n- a retry helper (looked for: retry, backoff)\n- the deadline"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains(&format!(
+                "{line} Not read, although it may matter: big.log."
+            )),
+            "{t}"
+        );
+        assert!(t.contains("\n\nNote: proj is paused: …"), "{t}");
+        // Hundreds of cited places: each file once, `n` → lines; `all` keeps the usual shape.
+        a.sources[2].rel_path = "src/f7.rs".into();
+        let v = answer_structured(&a, SourcesMode::Cited, false);
+        assert_eq!(
+            v["sources"],
+            json!([{"path": "src/f7.rs", "lines": {"3": "5-9", "7": "208-216, 220-224"}}])
+        );
+        let t = answer_text(&a, "q", SourcesMode::Cited);
+        assert!(
+            t.contains("\nsrc/f7.rs: [7] 208-216, 220-224, [3] 5-9\n"),
+            "{t}"
+        );
+        assert_eq!(
+            answer_structured(&a, SourcesMode::All, false)["sources"][0]["n"],
+            7
+        );
+        let many: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+        assert_eq!(first_names(&many).last().unwrap(), "and 10 more");
+        let plain = answer_structured(&d1(), SourcesMode::Cited, false);
+        for k in ["missing", "coverage", "not_read", "notes"] {
+            assert!(plain.get(k).is_none(), "{k}");
+        }
+        assert_eq!(with_notes(json!({"hits": []}), &[]), json!({"hits": []}));
+        assert_eq!(
+            with_notes(json!({"hits": []}), &["x".into()]),
+            json!({"hits": [], "notes": ["x"]})
+        );
     }
 
     #[test]
@@ -1079,6 +1304,8 @@ mod tests {
         assert_eq!((p.sources, p.debug), (SourcesMode::NoSources, true));
         let p: AnswerParams = parse(args(json!({"question": "q", "sources": "all"}))).unwrap();
         assert_eq!(p.sources, SourcesMode::All);
+        let p: AnswerParams = parse(args(json!({"question": "q", "thorough": true}))).unwrap();
+        assert_eq!(p.validate("c").unwrap().thorough, Some(true));
         // An unknown value is a bad argument (-32602 at the server).
         assert!(parse::<AnswerParams>(args(json!({"question": "q", "sources": "some"}))).is_err());
     }

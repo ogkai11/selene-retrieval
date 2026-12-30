@@ -469,6 +469,24 @@ UPDATE folders SET indexing_mode = 'vector'
     WHERE indexing_mode = 'files_only' AND kind <> 'indexed';
 "#;
 
+/// Migration 6 (Amendment 19): consent for `survey` (the file list and whole files, for thorough
+/// answers and prompts). SQLite can't change a CHECK in place, so the table is rebuilt; every
+/// earlier consent is kept and none of them covers `survey`.
+const V6: &str = r#"
+CREATE TABLE egress_consent_v6 (
+    provider   TEXT    NOT NULL,
+    purpose    TEXT    NOT NULL CHECK (purpose IN
+                   ('embed_doc','embed_query','rerank','answer','enhance','iterate','validate_key','list_models',
+                    'survey')),
+    granted_at INTEGER NOT NULL,
+    PRIMARY KEY (provider, purpose)
+) STRICT, WITHOUT ROWID;
+INSERT INTO egress_consent_v6(provider, purpose, granted_at)
+    SELECT provider, purpose, granted_at FROM egress_consent;
+DROP TABLE egress_consent;
+ALTER TABLE egress_consent_v6 RENAME TO egress_consent;
+"#;
+
 /// All migrations, oldest first.
 pub fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
@@ -477,11 +495,12 @@ pub fn migrations() -> Migrations<'static> {
         M::up(V3).foreign_key_check(),
         M::up(V4).foreign_key_check(),
         M::up(V5).foreign_key_check(),
+        M::up(V6).foreign_key_check(),
     ])
 }
 
 /// Schema version after all migrations.
-pub const LATEST_VERSION: usize = 5;
+pub const LATEST_VERSION: usize = 6;
 
 #[cfg(test)]
 mod tests {
@@ -698,6 +717,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(id, 1);
+    }
+
+    /// Amendment 19: earlier consents survive V6 and none of them covers `survey`.
+    #[test]
+    fn v6_keeps_consents_and_knows_survey() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut c, 5).unwrap();
+        c.execute_batch(
+            "INSERT INTO egress_consent VALUES ('p', 'answer', 1), ('p', 'enhance', 2);",
+        )
+        .unwrap();
+        let survey = "INSERT INTO egress_consent VALUES ('p', 'survey', 3)";
+        assert!(c.execute(survey, []).is_err(), "V5 refuses the purpose");
+        migrations().to_latest(&mut c).unwrap();
+        let rows: Vec<(String, i64)> = c
+            .prepare("SELECT purpose, granted_at FROM egress_consent ORDER BY purpose")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [("answer".to_string(), 1), ("enhance".to_string(), 2)]
+        );
+        c.execute(survey, []).unwrap();
+        assert!(
+            c.execute("INSERT INTO egress_consent VALUES ('p', 'made_up', 3)", [])
+                .is_err()
+        );
     }
 
     /// Amendment 17: a V4 catalog upgrades to V5 in place. A Files-only folder is paused and

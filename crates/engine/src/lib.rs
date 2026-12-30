@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! data dir rule → settings.toml (zero-config: created with defaults) → catalog open
-//!   → start_epoch (fences old leases) → embedder (bundled model, sha256-checked) + profile
+//!   → start_epoch (fences old leases) → embedder (model files checked, loaded at first use)
+//!     + profile
 //!   → open stores per collection (Lance table of the ACTIVE index + tantivy) → StoreRegistry
 //!   → copy each store's own watermark into the catalog cache → finalize_applied
 //!   → re-validate folder roots (unavailable, never deleted) → tier detection (silent; meta)
@@ -52,6 +53,7 @@ pub mod indexloc;
 /// Moving the search index to another drive (M4-E, page 32).
 pub mod indexmove;
 pub mod ingest;
+mod library;
 /// The AI provider: consent gate, chat provider slot, providers / consent / answers app-RPC (M3-Q).
 pub mod llm;
 /// The multilingual search model profile and its pins (M3-Q).
@@ -97,7 +99,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use bus::EventBus;
 pub use clients::Scope;
-pub use handle::{AlsoAtOut, EngineHandle, SearchArgs, SearchHitOut, SearchOutput};
+pub use handle::{AlsoAtOut, EngineHandle, SearchArgs, SearchHitOut, SearchOutput, folder_words};
 pub use sr_common::api::FolderInfo;
 pub use sr_core::query::{Scores, SearchMode};
 
@@ -184,6 +186,8 @@ pub struct EngineConfig {
     /// M5-E (R-UX36): tokens the cross-encoder reads per pair (`None` = [`rerank::RERANK_MAX_TOKENS`]);
     /// the eval bench measures the speed / quality trade-off with it.
     pub rerank_max_tokens: Option<usize>,
+    /// The survey's reading model (`None` = the provider table's; the eval bench compares models).
+    pub reader_model: Option<String>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -232,6 +236,7 @@ impl EngineConfig {
             llm: None,
             policy: None,
             rerank_max_tokens: None,
+            reader_model: None,
         }
     }
 
@@ -392,6 +397,10 @@ pub(crate) struct Inner {
     pub(crate) clients: Mutex<clients::ClientsState>,
     /// M4-E: in-flight `answer` / `enhance_prompt` calls by request id (pages 27-28).
     pub(crate) requests: requests::Requests,
+    /// Prompts being worked out with the user (Amendment 19; in memory only).
+    pub(crate) threads: answers::Threads,
+    /// One line per file content for the survey's map (Amendment 19).
+    pub(crate) outlines: library::Outlines,
     /// M4-E: opt-in HTTP policy, tokens and listener state (page 29).
     pub(crate) http: httpctl::HttpControl,
     /// M5-C: CLI sign-in status cache and open sign-in windows.
@@ -727,6 +736,8 @@ impl Engine {
             default_group,
             clients: Mutex::new(clients::ClientsState::default()),
             requests: requests::Requests::default(),
+            threads: answers::Threads::default(),
+            outlines: library::Outlines::default(),
             http,
             #[cfg(feature = "remote")]
             cli: cli_signin::CliSignin::default(),

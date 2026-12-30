@@ -1,42 +1,65 @@
-//! `answer` and `enhance_prompt` over the engine (M3-Q; docs/03 synthesizer / prompt-enhancement
-//! rows; decision 7 / 0.A Q4 "answer and iterate scope = the queried collections only").
+//! `answer` and `enhance_prompt` over the engine (M3-Q; Amendment 19; decision 7 / 0.A Q4 "answer
+//! scope = the queried collections only").
 //!
 //! * **Scope.** The question's scope is the folders the caller named, else every *indexed* folder
-//!   (access-grant folders only when named). The first search, every `read_file` step and every
-//!   deeper-answer search are limited to exactly those folders; `read_file` goes through the same
-//!   `SandboxFs` checks and secret denylist as app-RPC `files.read`.
-//! * **No provider call without evidence.** When the search finds nothing close (R-UX18), the
-//!   answer is "Nothing closely matched" and the provider is not called (page 27).
-//! * **Consent.** The remote provider's egress gate refuses until the user allowed "answers"
-//!   (page 22); the refusal is `PrivacyBlocked` with the AllowRemote action, and the app is told
-//!   through `consent.needed`.
+//!   (access-grant folders only when named). Every search, read and file list is limited to exactly
+//!   those folders.
+//! * **Quick answer** (`sr_core::answer`): one search, one look at the best passages, a few
+//!   `read_file` steps through the same `SandboxFs` checks and secret denylist as app-RPC
+//!   `files.read`. When the search finds nothing close (R-UX18) the provider is not called.
+//! * **Survey** (`sr_core::scout`): deeper answers and the Prompt Enhancer. Every file is looked
+//!   at, the ones that matter are read in full, every fact is checked, gaps are named.
+//! * **Consent.** The remote provider's egress gate refuses until the user allowed "answers" or
+//!   "better prompts" (page 22); the refusal is `PrivacyBlocked` with the AllowRemote action, and
+//!   the app is told through `consent.needed`. The file list and whole files are a consent of
+//!   their own ([`Purpose::Survey`]): without it the survey works from matching passages only,
+//!   the app is told once, and the result says what it could not look at.
+//! * **Next steps.** A prompt keeps a thread in memory ([`Threads`]), so the user's reply
+//!   continues from what is already known. Never on disk.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sr_catalog::model::FolderKind;
 use sr_catalog::repo::folders;
-use sr_common::error::{Error, ErrorCode};
+use sr_common::api::{RequestPhase, RequestStep};
+use sr_common::error::{Error, ErrorCode, Purpose};
 use sr_common::ids::FolderId;
-use sr_core::answer::{AlsoAt, AnswerConfig, AnswerTools, FileExcerpt, Source};
-pub use sr_core::answer::{AnswerPhase, Citation};
-pub use sr_core::enhance::{AgentContext, Enhanced, HistoryMessage, InputType};
-use sr_core::enhance::{EnhanceConfig, EnhanceHit, EnhanceInput};
+pub use sr_core::answer::Citation;
+use sr_core::answer::{AlsoAt, AnswerConfig, AnswerPhase, AnswerTools, FileExcerpt, Source};
+use sr_core::scout::{self, ContextPart, Goal, Memory, Phase, ScoutConfig, Survey};
+pub use sr_core::scout::{Coverage, Missing, Question, Reply, Spent};
+use sr_providers::EgressCtx;
 use tokio_util::sync::CancellationToken;
 
 use crate::EngineHandle;
 use crate::files::ReadFileRequest;
 use crate::handle::{AlsoAtOut, SearchArgs, SearchHitOut};
+use crate::library::ScopeLibrary;
+use crate::llm::LlmSlot;
 
-/// Default `maxSources`: the most passages one answer shows the model, reads and deeper rounds
-/// included (the first search takes 9 of them, docs/06 issue 1, picked from a wider search file
-/// by file, docs/08).
+/// Default `maxSources`: the most passages one quick answer shows the model, reads included (the
+/// first search takes 9 of them, docs/06 issue 1, picked from a wider search file by file,
+/// docs/08).
 pub const ANSWER_SOURCES: u32 = 12;
 
-/// Passages one deeper-answer search adds at most (before the `maxSources` total applies).
-pub const DEEPER_ROUND_SOURCES: usize = 8;
+/// Where a request is, for the app and for MCP progress.
+pub type Report = Arc<dyn Fn(RequestStep) + Send + Sync>;
+
+/// Shown with a result that had to do without the survey consent.
+pub const NARROW_NOTE: &str = "Only passages that matched a search were used. For complete results, allow Selene Retrieval to look at your file list and read the files that matter (the app asks, or Providers & Keys).";
+
+/// Longest thorough answer: AI apps end a tool call after a few minutes.
+const ANSWER_TIME: Duration = Duration::from_secs(170);
+/// Longest prompt: it is written in our own window, so completeness goes first.
+const PROMPT_TIME: Duration = Duration::from_secs(240);
+/// Prompts kept for a next step.
+const THREADS: usize = 16;
+/// An unfinished prompt is forgotten after this long without a reply.
+const THREAD_LIFE: Duration = Duration::from_secs(2 * 60 * 60);
 
 impl sr_core::query::Passage for SearchHitOut {
     fn passage_folder(&self) -> FolderId {
@@ -57,9 +80,12 @@ pub struct AnswerArgs {
     /// Limit to these folders (`None` = every indexed folder).
     #[serde(default)]
     pub folder_ids: Option<Vec<FolderId>>,
-    /// Passages to start from (default 12, max 30).
+    /// Quick answer: passages to use in total (default 12, max 30).
     #[serde(default)]
     pub max_sources: Option<u32>,
+    /// Look at every file instead of the best passages. `None` = the user's "Deeper answers".
+    #[serde(default)]
+    pub thorough: Option<bool>,
     /// MCP client id (audit only).
     #[serde(default)]
     pub client_id: Option<String>,
@@ -87,7 +113,7 @@ pub struct SourceOut {
     pub also_at: Vec<AlsoAtOut>,
 }
 
-/// Folder id → display name.
+/// Folder id → display name, or → root (display form).
 type FolderNames = HashMap<FolderId, String>;
 
 /// A search hit as an answer source (numbered later).
@@ -102,7 +128,6 @@ fn hit_source(h: SearchHitOut) -> Source {
         text: h.snippet,
         from_read: false,
         folder_id: Some(h.folder_id),
-        text_hash: h.text_hash,
         also_at: h
             .also_at
             .into_iter()
@@ -117,17 +142,27 @@ fn hit_source(h: SearchHitOut) -> Source {
 }
 
 /// `answer` result.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnswerOutput {
     pub text: String,
     pub citations: Vec<Citation>,
     pub sources: Vec<SourceOut>,
+    /// What was looked for and not found. Empty = nothing known to be missing.
+    #[serde(default)]
+    pub missing: Vec<Missing>,
+    /// What the index can't see right now, and what the result had to do without.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Counted by the engine; only for a survey.
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
     /// Nothing in the folders matched: no provider call was made.
     pub no_good_match: bool,
     /// No folder has been added yet.
     pub no_folders: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Times a survey went back to the files.
     pub rounds: u32,
     pub tool_steps: usize,
     pub files_read: Vec<String>,
@@ -139,29 +174,57 @@ pub struct AnswerOutput {
 /// `enhance_prompt` arguments.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnhanceArgs {
+    /// The rough prompt (with `thread`: ignored, the thread knows it).
+    #[serde(default)]
     pub prompt: String,
-    /// Caller-supplied memories (markdown bullets).
+    /// What belongs to the prompt but isn't in the files: conversation, notes, attachments.
     #[serde(default)]
-    pub memories: Option<String>,
-    /// Recent chat messages, oldest → newest (`role` user / assistant).
+    pub context: Vec<ContextPart>,
+    /// Continue an earlier result with `replies` and / or `note`.
     #[serde(default)]
-    pub history: Vec<HistoryMessage>,
-    /// Current composer attachments, formatted (reference only).
+    pub thread: Option<sr_common::ids::ThreadId>,
     #[serde(default)]
-    pub attachments: Option<String>,
+    pub replies: Vec<Reply>,
+    /// What to change, in the user's words.
     #[serde(default)]
-    pub agent: AgentContext,
+    pub note: Option<String>,
+    /// The thread's prompt after the user edited it.
+    #[serde(default)]
+    pub edited: Option<String>,
     #[serde(default)]
     pub folder_ids: Option<Vec<FolderId>>,
     #[serde(default)]
     pub client_id: Option<String>,
 }
 
+/// A checked fact behind a prompt: where it is and what is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub path: String,
+    pub rel_path: String,
+    pub folder_name: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub text: String,
+    pub essential: bool,
+}
+
 /// `enhance_prompt` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnhanceOutput {
-    #[serde(flatten)]
-    pub result: sr_core::enhance::Enhanced,
+    /// Markdown, ready to hand to an AI agent.
+    pub prompt: String,
+    /// Send it back with `replies` or a `note` to go on from here.
+    pub thread: sr_common::ids::ThreadId,
+    pub questions: Vec<Question>,
+    pub missing: Vec<Missing>,
+    pub places: Vec<Place>,
+    pub coverage: Coverage,
+    pub notes: Vec<String>,
+    pub spent: Spent,
+    /// For the benchmark; no caller needs it.
+    #[serde(skip)]
+    pub looked_at: Vec<scout::Looked>,
     pub provider: Option<String>,
     pub model: Option<String>,
 }
@@ -170,17 +233,80 @@ fn not_configured() -> Error {
     Error::new(ErrorCode::ProviderNotConfigured)
 }
 
-/// The answer's tools: reads and searches limited to `scope`.
+// ---------------------------------------------------------------------------------------- threads
+
+struct Thread {
+    id: sr_common::ids::ThreadId,
+    scope: Vec<FolderId>,
+    client: Option<String>,
+    memory: Arc<Memory>,
+    used: Instant,
+}
+
+/// Prompts being worked out, newest last. In memory only: gone after two hours or a restart.
+#[derive(Default)]
+pub(crate) struct Threads(Mutex<VecDeque<Thread>>);
+
+impl std::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Threads").finish_non_exhaustive()
+    }
+}
+
+impl Threads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<Thread>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(
+        &self,
+        id: sr_common::ids::ThreadId,
+        client: Option<&str>,
+    ) -> Option<(Vec<FolderId>, Arc<Memory>)> {
+        let mut t = self.lock();
+        t.retain(|x| x.used.elapsed() < THREAD_LIFE);
+        t.iter_mut()
+            // An app can only go on with its own thread.
+            .find(|x| x.id == id && x.client.as_deref() == client)
+            .map(|x| {
+                x.used = Instant::now();
+                (x.scope.clone(), x.memory.clone())
+            })
+    }
+
+    /// Each step is a thread of its own, so going back to an earlier version stays possible.
+    fn keep(
+        &self,
+        scope: Vec<FolderId>,
+        client: Option<String>,
+        memory: Memory,
+    ) -> sr_common::ids::ThreadId {
+        let id = sr_common::ids::ThreadId::new();
+        let mut t = self.lock();
+        t.retain(|x| x.used.elapsed() < THREAD_LIFE);
+        while t.len() >= THREADS {
+            t.pop_front();
+        }
+        t.push_back(Thread {
+            id,
+            scope,
+            client,
+            memory: Arc::new(memory),
+            used: Instant::now(),
+        });
+        id
+    }
+}
+
+// ----------------------------------------------------------------------------------------- reads
+
+/// The quick answer's reads, limited to `scope`.
 struct ScopedTools {
     engine: EngineHandle,
     scope: Vec<FolderId>,
     names: FolderNames,
-}
-
-impl ScopedTools {
-    fn folder_name(&self, id: FolderId) -> String {
-        self.names.get(&id).cloned().unwrap_or_default()
-    }
 }
 
 impl AnswerTools for ScopedTools {
@@ -205,7 +331,7 @@ impl AnswerTools for ScopedTools {
             }
             let u = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
             Ok(FileExcerpt {
-                folder: self.folder_name(r.folder_id),
+                folder: self.names.get(&r.folder_id).cloned().unwrap_or_default(),
                 folder_id: Some(r.folder_id),
                 path: r.path,
                 rel_path: r.rel_path,
@@ -216,15 +342,26 @@ impl AnswerTools for ScopedTools {
             })
         })
     }
+}
 
-    fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, sr_common::Result<Vec<Source>>> {
-        Box::pin(async move {
-            let out = self
-                .engine
-                .answer_passages(query, DEEPER_ROUND_SOURCES, Some(self.scope.clone()), None)
-                .await?;
-            Ok(out.hits.into_iter().map(hit_source).collect())
-        })
+/// A survey phase as the step callers show.
+fn survey_step(p: Phase) -> RequestStep {
+    let n = |x: usize| u32::try_from(x).ok();
+    match p {
+        Phase::Looking { files } => RequestStep {
+            files: n(files),
+            ..RequestStep::new(RequestPhase::Looking)
+        },
+        Phase::Reading { files } => RequestStep {
+            files: n(files),
+            ..RequestStep::new(RequestPhase::ReadingFiles)
+        },
+        Phase::Checking => RequestStep::new(RequestPhase::Checking),
+        Phase::LookingAgain { round, max } => RequestStep {
+            round: Some(round),
+            max: Some(max),
+            ..RequestStep::new(RequestPhase::SearchingAgain)
+        },
     }
 }
 
@@ -310,12 +447,67 @@ impl EngineHandle {
         Ok((scope, names))
     }
 
-    /// `answer`: a written answer with citations from the user's folders. `progress` gets the
-    /// phases ("Reading your files…", "Writing the answer…", "Searching again (round n of m)…").
+    /// May the file list and whole files go to this provider? Without an answer yet the app is
+    /// asked (once: a "Don't allow" is remembered until the user changes it).
+    async fn may_survey(&self, provider: &str) -> Result<bool, Error> {
+        let (p, declined_key) = (provider.to_string(), survey_declined_key(provider));
+        let (allowed, declined) = self
+            .inner()
+            .cat
+            .read_async(move |c| {
+                Ok((
+                    sr_catalog::repo::privacy::has_consent(c, &p, Purpose::Survey)?,
+                    sr_catalog::repo::meta::get(c, &declined_key)?.is_some(),
+                ))
+            })
+            .await?;
+        if !allowed && !declined {
+            // Refused, remembered as the pending question and pushed to the app.
+            let _ = self.privacy_gate().check(provider, Purpose::Survey);
+        }
+        Ok(allowed)
+    }
+
+    fn scout_config(
+        &self,
+        slot: &LlmSlot,
+        purpose: Purpose,
+        wide: bool,
+        client_id: Option<String>,
+    ) -> ScoutConfig {
+        let max_rounds = self
+            .inner()
+            .settings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answers
+            .max_rounds
+            .clamp(1, 5);
+        ScoutConfig {
+            lead_model: slot.model.clone(),
+            reader_model: slot.reader.clone(),
+            purpose,
+            wide,
+            parallel: slot.parallel,
+            max_rounds,
+            deadline: if purpose == Purpose::Enhance {
+                PROMPT_TIME
+            } else {
+                ANSWER_TIME
+            },
+            egress: EgressCtx {
+                collection_id: Some(self.inner().default_collection.to_string()),
+                client_id,
+            },
+            ..ScoutConfig::default()
+        }
+    }
+
+    /// `answer`: a written answer with citations from the user's folders. `report` gets the steps.
     pub async fn answer(
         &self,
         args: AnswerArgs,
-        progress: Arc<dyn Fn(AnswerPhase) + Send + Sync>,
+        report: Report,
         cancel: &CancellationToken,
     ) -> Result<AnswerOutput, Error> {
         let question = args.question.trim().to_string();
@@ -323,18 +515,19 @@ impl EngineHandle {
             return Err(Error::new(ErrorCode::InvalidInput).with_detail("empty question"));
         }
         let slot = self.llm_slot().ok_or_else(not_configured)?;
-        let s = self
+        let answers = self
             .inner()
             .settings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answers
             .clone();
-        if !s.answers.answers_enabled {
+        if !answers.answers_enabled {
             return Err(not_configured().with_detail("answers are turned off in Selene Retrieval"));
         }
         let (scope, names) = self.answer_scope(args.folder_ids.as_deref()).await?;
         // Folder roots (display form) for the sources' `folder_root` (docs/06 change 2).
-        let roots: HashMap<FolderId, String> = self
+        let roots: FolderNames = self
             .inner()
             .cat
             .read_async(folders::folders)
@@ -342,48 +535,72 @@ impl EngineHandle {
             .into_iter()
             .map(|f| (f.id, f.root_path.to_string_lossy().into_owned()))
             .collect();
-        let empty = |no_folders: bool| AnswerOutput {
-            text: String::new(),
-            citations: Vec::new(),
-            sources: Vec::new(),
-            no_good_match: !no_folders,
-            no_folders,
-            provider: Some(slot.display_name.clone()),
-            model: None,
-            rounds: 0,
-            tool_steps: 0,
-            files_read: Vec::new(),
-            structured: false,
-            input_tokens: 0,
-            output_tokens: 0,
-        };
         if scope.is_empty() {
-            return Ok(empty(true));
+            return Ok(AnswerOutput {
+                no_folders: true,
+                provider: Some(slot.display_name),
+                ..AnswerOutput::default()
+            });
         }
+        if args.thorough.unwrap_or(answers.deeper_answers) {
+            let wide = self.may_survey(&slot.provider_id).await?;
+            let cfg = self.scout_config(&slot, Purpose::Answer, wide, args.client_id);
+            let lib = ScopeLibrary::new(self.clone(), scope);
+            let req = scout::Request {
+                goal: Goal::Answer,
+                text: &question,
+                context: &[],
+                previous: None,
+                replies: &[],
+                note: None,
+                edited: None,
+            };
+            let on_phase = move |p| report(survey_step(p));
+            let s = scout::survey(&*slot.llm, &cfg, req, &lib, &on_phase, cancel).await?;
+            return Ok(survey_answer(s, &slot, wide, &roots));
+        }
+        self.quick_answer(&slot, question, args, scope, (names, roots), report, cancel)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn quick_answer(
+        &self,
+        slot: &LlmSlot,
+        question: String,
+        args: AnswerArgs,
+        scope: Vec<FolderId>,
+        (names, roots): (FolderNames, FolderNames),
+        report: Report,
+        cancel: &CancellationToken,
+    ) -> Result<AnswerOutput, Error> {
         // docs/06 issue 1: `maxSources` is the total the model sees; the first search leaves a
-        // quarter of it for `read_file` excerpts and deeper rounds.
+        // quarter of it for `read_file` excerpts.
         let max = args.max_sources.unwrap_or(ANSWER_SOURCES).clamp(1, 30);
         // docs/08: the first search looks wider than its share and picks file by file.
         let first = sr_core::answer::first_search_sources(max as usize);
         let found = self
             .answer_passages(&question, first, Some(scope.clone()), None)
             .await?;
-        if found.no_folders {
-            return Ok(empty(true));
-        }
-        if found.hits.is_empty() {
+        // What the index can't see matters most when little was found.
+        let notes = self.index_notes(Some(&scope), true).await?;
+        if found.no_folders || found.hits.is_empty() {
             // R-UX18 / page 27: nothing to answer from, so the provider is not called.
-            return Ok(empty(false));
+            return Ok(AnswerOutput {
+                no_folders: found.no_folders,
+                no_good_match: !found.no_folders,
+                notes,
+                provider: Some(slot.display_name.clone()),
+                ..AnswerOutput::default()
+            });
         }
         let sources: Vec<Source> = found.hits.into_iter().map(hit_source).collect();
         let cfg = AnswerConfig {
             model: slot.model.clone(),
-            deeper: s.answers.deeper_answers,
-            max_rounds: s.answers.max_rounds.clamp(1, 5),
             max_sources: max as usize,
-            egress: sr_providers::EgressCtx {
+            egress: EgressCtx {
                 collection_id: Some(self.inner().default_collection.to_string()),
-                client_id: args.client_id.clone(),
+                client_id: args.client_id,
             },
             ..AnswerConfig::default()
         };
@@ -392,185 +609,207 @@ impl EngineHandle {
             scope,
             names: names.clone(),
         };
-        let p = progress.clone();
-        let report = move |ph: AnswerPhase| p(ph);
+        let on_phase = move |p| {
+            report(RequestStep::new(match p {
+                AnswerPhase::ReadingFiles { .. } => RequestPhase::ReadingFiles,
+                AnswerPhase::Writing => RequestPhase::Writing,
+            }));
+        };
         let a = sr_core::answer::answer(
-            &*slot.llm, &cfg, &question, sources, &tools, &report, cancel,
+            &*slot.llm, &cfg, &question, sources, &tools, &on_phase, cancel,
         )
         .await?;
-        tracing::info!(target: "sr_engine::answer", rounds = a.rounds, steps = a.tool_steps, sources = a.sources.len(), structured = a.structured, "answer written");
+        tracing::info!(target: "sr_engine::answer", steps = a.tool_steps, sources = a.sources.len(), missing = a.missing.len(), structured = a.structured, "answer written");
         Ok(AnswerOutput {
             text: a.text,
             citations: a.citations,
+            missing: a
+                .missing
+                .into_iter()
+                .map(|what| Missing {
+                    what,
+                    looked_for: String::new(),
+                })
+                .collect(),
+            notes,
             sources: a
                 .sources
                 .into_iter()
-                .map(|s| SourceOut {
-                    snippet: s.text.chars().take(600).collect(),
-                    n: s.n,
-                    path: s.path,
-                    rel_path: s.rel_path,
-                    folder_name: s.folder,
-                    folder_root: s
-                        .folder_id
-                        .and_then(|f| roots.get(&f).cloned())
-                        .unwrap_or_default(),
-                    folder_id: s.folder_id,
-                    line_start: s.line_start,
-                    line_end: s.line_end,
-                    from_read: s.from_read,
-                    also_at: s
-                        .also_at
-                        .into_iter()
-                        .map(|a| AlsoAtOut {
-                            folder_name: names.get(&a.folder_id).cloned().unwrap_or_default(),
-                            folder_root: roots.get(&a.folder_id).cloned().unwrap_or_default(),
-                            folder_id: a.folder_id,
-                            rel_path: a.path,
-                            line_start: a.line_start,
-                            line_end: a.line_end,
-                        })
-                        .collect(),
-                })
+                .map(|s| source_out(s, &names, &roots))
                 .collect(),
-            no_good_match: false,
-            no_folders: false,
             provider: Some(slot.display_name.clone()),
             model: (!slot.model.is_empty()).then(|| slot.model.clone()),
-            rounds: a.rounds,
             tool_steps: a.tool_steps,
             files_read: a.files_read,
             structured: a.structured,
             input_tokens: a.input_tokens,
             output_tokens: a.output_tokens,
+            ..AnswerOutput::default()
         })
     }
 
-    /// `enhance_prompt`: Selene's V2 enhancer over the user's folders (hybrid top 25, minScore
-    /// 0.05, file tree, caller-supplied memories and history; 0.3 / 3000 tokens / 135 s).
+    /// `enhance_prompt`: a rough prompt becomes one an AI agent can start from, with every place
+    /// that matters, what doesn't exist, and at most three questions to the user. With `thread`
+    /// it goes on from an earlier result.
     pub async fn enhance_prompt(
         &self,
         args: EnhanceArgs,
-        cancel: &CancellationToken,
-    ) -> Result<EnhanceOutput, Error> {
-        self.enhance_prompt_with_progress(args, None, cancel).await
-    }
-
-    /// [`Self::enhance_prompt`] reporting its phases (M4 app `request.progress`): `Searching`
-    /// before the folder search, `Improving` before the provider request.
-    pub async fn enhance_prompt_with_progress(
-        &self,
-        args: EnhanceArgs,
-        progress: Option<&(dyn Fn(sr_common::api::RequestPhase) + Send + Sync)>,
+        report: Report,
         cancel: &CancellationToken,
     ) -> Result<EnhanceOutput, Error> {
         let slot = self.llm_slot().ok_or_else(not_configured)?;
-        let (scope, names) = self.answer_scope(args.folder_ids.as_deref()).await?;
-        if let Some(p) = progress {
-            p(sr_common::api::RequestPhase::Searching);
-        }
-        let mut hits = Vec::new();
-        if sr_core::enhance::can_enhance(&args.prompt) && !scope.is_empty() {
-            let found = self
-                .search(SearchArgs {
-                    query: args.prompt.trim().to_string(),
-                    max_results: Some(sr_core::enhance::ENHANCE_MAX_RESULTS),
-                    min_score: Some(sr_core::enhance::ENHANCE_MIN_SCORE),
-                    folder_ids: Some(scope.clone()),
-                    mode: None,
-                    collapse_duplicates: None,
-                })
-                .await?;
-            hits = found
-                .hits
-                .into_iter()
-                .map(|h| EnhanceHit {
-                    rel_path: h.rel_path,
-                    line_start: h.line_start,
-                    text: h.snippet,
-                })
-                .collect();
-        }
-        let tree = self.tree_summaries(&scope, &names).await?;
-        let input = EnhanceInput {
-            prompt: args.prompt,
-            searched: !scope.is_empty(),
-            hits,
-            tree,
-            memories: args.memories,
-            history: args.history,
-            attachments: args.attachments,
-            agent: args.agent,
+        let earlier = match args.thread {
+            Some(id) => Some(
+                self.inner()
+                    .threads
+                    .get(id, args.client_id.as_deref())
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound).with_detail("this prompt is no longer kept")
+                    })?,
+            ),
+            None => None,
         };
-        let cfg = EnhanceConfig {
-            model: slot.model.clone(),
-            egress: sr_providers::EgressCtx {
-                collection_id: Some(self.inner().default_collection.to_string()),
-                client_id: args.client_id,
-            },
-            ..EnhanceConfig::default()
+        let (scope, memory) = match earlier {
+            Some((scope, m)) => (scope, Some(m)),
+            None => (self.answer_scope(args.folder_ids.as_deref()).await?.0, None),
         };
-        if let Some(p) = progress {
-            p(sr_common::api::RequestPhase::Improving);
+        let trimmed = |t: &Option<String>| {
+            t.as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        };
+        let (note, edited) = (trimmed(&args.note), trimmed(&args.edited));
+        let text = memory
+            .as_ref()
+            .map_or_else(|| args.prompt.trim().to_string(), |m| m.request.clone());
+        if text.is_empty() {
+            return Err(Error::new(ErrorCode::InvalidInput).with_detail("empty prompt"));
         }
-        let r = sr_core::enhance::enhance(&*slot.llm, &cfg, &input, cancel).await?;
-        tracing::info!(target: "sr_engine::enhance", used_llm = r.used_llm, fallback = r.fallback, files = r.files.len(), "prompt enhanced");
+        let wide = self.may_survey(&slot.provider_id).await?;
+        let cfg = self.scout_config(&slot, Purpose::Enhance, wide, args.client_id.clone());
+        let lib = ScopeLibrary::new(self.clone(), scope.clone());
+        let req = scout::Request {
+            goal: Goal::Prompt,
+            text: &text,
+            context: &args.context,
+            previous: memory.as_deref(),
+            replies: &args.replies,
+            note: note.as_deref(),
+            edited: edited.as_deref(),
+        };
+        let on_phase = move |p| report(survey_step(p));
+        let s = scout::survey(&*slot.llm, &cfg, req, &lib, &on_phase, cancel).await?;
+        let places = s
+            .memory
+            .facts
+            .iter()
+            .filter(|_| wide)
+            .map(|f| Place {
+                path: f.path.clone(),
+                rel_path: f.rel_path.clone(),
+                folder_name: f.folder.clone(),
+                line_start: f.line_start,
+                line_end: f.line_end,
+                text: f.text.clone(),
+                essential: f.essential,
+            })
+            .collect();
+        let notes = result_notes(&s.coverage, wide);
         Ok(EnhanceOutput {
-            result: r,
+            thread: self.inner().threads.keep(scope, args.client_id, s.memory),
+            prompt: s.text,
+            questions: s.questions,
+            missing: s.missing,
+            places,
+            coverage: s.coverage,
+            notes,
+            spent: s.spent,
+            looked_at: s.looked_at,
             provider: Some(slot.display_name.clone()),
             model: (!slot.model.is_empty()).then(|| slot.model.clone()),
         })
     }
+}
 
-    /// `<file_tree>` for the enhancer (Selene `formatFileTreeCompact` inputs): per folder, its
-    /// file count, directory count (to depth 3) and top-level directories, from the catalog.
-    async fn tree_summaries(
-        &self,
-        scope: &[FolderId],
-        names: &FolderNames,
-    ) -> Result<Vec<sr_core::enhance::TreeSummary>, Error> {
-        let mut out = Vec::new();
-        for id in scope {
-            let fid = *id;
-            let paths: Vec<String> = self
-                .inner()
-                .cat
-                .read_async(move |c| {
-                    let mut st = c
-                        .prepare(
-                            "SELECT rel_path FROM files WHERE folder_id = ?1 AND state != 'dead'
-                             ORDER BY rel_path LIMIT 20000",
-                        )
-                        .map_err(sr_catalog::map_db_err)?;
-                    let v = st
-                        .query_map([fid.to_bytes()], |r| r.get::<_, String>(0))
-                        .map_err(sr_catalog::map_db_err)?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                        .map_err(sr_catalog::map_db_err)?;
-                    Ok(v)
-                })
-                .await?;
-            let mut dirs = std::collections::BTreeSet::new();
-            let mut top = Vec::<String>::new();
-            for p in &paths {
-                let parts: Vec<&str> = p.split(['/', '\\']).collect();
-                for d in 1..parts
-                    .len()
-                    .min(sr_core::enhance::ENHANCE_TREE_MAX_DEPTH + 1)
-                {
-                    dirs.insert(parts[..d].join("/"));
-                }
-                if parts.len() > 1 && !top.iter().any(|t| t == parts[0]) {
-                    top.push(parts[0].to_string());
-                }
-            }
-            out.push(sr_core::enhance::TreeSummary {
-                display_name: names.get(id).cloned().unwrap_or_default(),
-                total_files: paths.len() as u64,
-                total_directories: dirs.len() as u64,
-                top_dirs: top,
-            });
-        }
-        Ok(out)
+/// Catalog `meta` key: the user answered "Don't allow" for the survey.
+pub(crate) fn survey_declined_key(provider: &str) -> String {
+    format!("survey_declined:{provider}")
+}
+
+/// What a result had to do without: the index's own gaps, the missing consent.
+fn result_notes(c: &Coverage, wide: bool) -> Vec<String> {
+    let mut notes = c.index_notes.clone();
+    if !wide {
+        notes.push(NARROW_NOTE.into());
+    }
+    notes
+}
+
+fn source_out(s: Source, names: &FolderNames, roots: &FolderNames) -> SourceOut {
+    let root = |f: &FolderId| roots.get(f).cloned().unwrap_or_default();
+    SourceOut {
+        snippet: s.text.chars().take(600).collect(),
+        n: s.n,
+        path: s.path,
+        rel_path: s.rel_path,
+        folder_name: s.folder,
+        folder_root: s.folder_id.as_ref().map(root).unwrap_or_default(),
+        folder_id: s.folder_id,
+        line_start: s.line_start,
+        line_end: s.line_end,
+        from_read: s.from_read,
+        also_at: s
+            .also_at
+            .into_iter()
+            .map(|a| AlsoAtOut {
+                folder_name: names.get(&a.folder_id).cloned().unwrap_or_default(),
+                folder_root: root(&a.folder_id),
+                folder_id: a.folder_id,
+                rel_path: a.path,
+                line_start: a.line_start,
+                line_end: a.line_end,
+            })
+            .collect(),
+    }
+}
+
+/// A survey's result in the shape of every answer: the facts are the sources, `[n]` the fact.
+fn survey_answer(s: Survey, slot: &LlmSlot, wide: bool, roots: &FolderNames) -> AnswerOutput {
+    let sources: Vec<Source> = s
+        .memory
+        .facts
+        .iter()
+        .map(|f| Source {
+            n: f.n,
+            path: f.path.clone(),
+            rel_path: f.rel_path.clone(),
+            folder: f.folder.clone(),
+            line_start: f.line_start,
+            line_end: f.line_end,
+            text: f.quote.clone(),
+            from_read: true,
+            folder_id: Some(f.folder_id),
+            also_at: Vec::new(),
+        })
+        .collect();
+    let none = FolderNames::new();
+    AnswerOutput {
+        citations: sr_core::answer::validate_citations(&s.text, &[], &sources),
+        sources: sources
+            .into_iter()
+            .map(|x| source_out(x, &none, roots))
+            .collect(),
+        text: s.text,
+        missing: s.missing,
+        notes: result_notes(&s.coverage, wide),
+        rounds: s.coverage.rounds,
+        coverage: Some(s.coverage),
+        provider: Some(slot.display_name.clone()),
+        model: (!slot.model.is_empty()).then(|| slot.model.clone()),
+        structured: true,
+        input_tokens: s.spent.lead_input + s.spent.reader_input,
+        output_tokens: s.spent.lead_output + s.spent.reader_output,
+        ..AnswerOutput::default()
     }
 }

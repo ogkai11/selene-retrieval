@@ -286,13 +286,32 @@ struct AppEnhanceParams {
     request_id: Option<String>,
 }
 
-fn progress_event(id: &str, kind: api::RequestKind, phase: api::RequestPhase) -> EngineEvent {
-    EngineEvent::RequestProgress(api::RequestProgress {
-        request_id: id.to_string(),
-        kind,
-        phase,
-        round: None,
-        max: None,
+/// The reply of a request; whatever a stopped one ended with, it was stopped.
+fn stopped<T: serde::Serialize>(
+    guard: &crate::requests::RequestGuard,
+    r: Result<T, Error>,
+) -> Result<Value, Error> {
+    match r {
+        Ok(v) => to_value(&v),
+        Err(e) if guard.token().is_cancelled() && e.code != ErrorCode::Cancelled => {
+            Err(Error::new(ErrorCode::Cancelled).with_detail(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Publishes the steps of a request the app can name; silent without a `request_id`.
+fn reporter(h: &EngineHandle, id: Option<&str>, kind: api::RequestKind) -> crate::answers::Report {
+    let Some(id) = id.map(str::to_string) else {
+        return std::sync::Arc::new(|_| {});
+    };
+    let bus = h.bus_arc();
+    std::sync::Arc::new(move |step| {
+        bus.publish(EngineEvent::RequestProgress(api::RequestProgress {
+            request_id: id.clone(),
+            kind,
+            step,
+        }));
     })
 }
 
@@ -416,67 +435,18 @@ pub async fn dispatch_session(
         ANSWER => {
             let a: AppAnswerParams = params(p)?;
             let guard = h.begin_request(a.request_id.as_deref(), session)?;
-            let progress: std::sync::Arc<dyn Fn(sr_core::answer::AnswerPhase) + Send + Sync> =
-                match a.request_id.clone() {
-                    Some(id) => {
-                        let bus = h.bus_arc();
-                        bus.publish(progress_event(
-                            &id,
-                            api::RequestKind::Answer,
-                            api::RequestPhase::Searching,
-                        ));
-                        std::sync::Arc::new(move |ph| {
-                            let (phase, round, max) = match ph {
-                                sr_core::answer::AnswerPhase::ReadingFiles { .. } => {
-                                    (api::RequestPhase::ReadingFiles, None, None)
-                                }
-                                sr_core::answer::AnswerPhase::Writing => {
-                                    (api::RequestPhase::Writing, None, None)
-                                }
-                                sr_core::answer::AnswerPhase::SearchingAgain { round, max } => {
-                                    (api::RequestPhase::SearchingAgain, Some(round), Some(max))
-                                }
-                            };
-                            bus.publish(EngineEvent::RequestProgress(api::RequestProgress {
-                                request_id: id.clone(),
-                                kind: api::RequestKind::Answer,
-                                phase,
-                                round,
-                                max,
-                            }));
-                        })
-                    }
-                    None => std::sync::Arc::new(|_| {}),
-                };
-            let r = h.answer(a.args, progress, guard.token()).await;
-            match r {
-                Ok(v) => to_value(&v),
-                Err(e) if guard.token().is_cancelled() && e.code != ErrorCode::Cancelled => {
-                    Err(Error::new(ErrorCode::Cancelled).with_detail(e.to_string()))
-                }
-                Err(e) => Err(e),
-            }
+            let report = reporter(h, a.request_id.as_deref(), api::RequestKind::Answer);
+            report(api::RequestStep::new(api::RequestPhase::Searching));
+            stopped(&guard, h.answer(a.args, report, guard.token()).await)
         }
         ENHANCE_PROMPT => {
             let a: AppEnhanceParams = params(p)?;
             let guard = h.begin_request(a.request_id.as_deref(), session)?;
-            let bus = h.bus_arc();
-            let rid = a.request_id.clone();
-            let report = move |phase: api::RequestPhase| {
-                if let Some(id) = &rid {
-                    bus.publish(progress_event(id, api::RequestKind::Enhance, phase));
-                }
-            };
-            let r = h
-                .enhance_prompt_with_progress(a.args, Some(&report), guard.token())
-                .await;
-            match r {
-                Ok(v) => to_value(&v),
-                Err(e) if guard.token().is_cancelled() && e.code != ErrorCode::Cancelled => {
-                    Err(Error::new(ErrorCode::Cancelled).with_detail(e.to_string()))
-                }
-                Err(e) => Err(e),
-            }
+            let report = reporter(h, a.request_id.as_deref(), api::RequestKind::Enhance);
+            stopped(
+                &guard,
+                h.enhance_prompt(a.args, report, guard.token()).await,
+            )
         }
         #[cfg(feature = "local")]
         SEARCH_MODEL_USE_RECOMMENDED => {

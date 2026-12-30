@@ -831,9 +831,11 @@ mod tests {
         let e = EngineEvent::RequestProgress(crate::api::RequestProgress {
             request_id: "r1".into(),
             kind: crate::api::RequestKind::Answer,
-            phase: crate::api::RequestPhase::SearchingAgain,
-            round: Some(1),
-            max: Some(2),
+            step: crate::api::RequestStep {
+                round: Some(1),
+                max: Some(2),
+                ..crate::api::RequestStep::new(crate::api::RequestPhase::SearchingAgain)
+            },
         });
         let v = serde_json::to_value(&e).unwrap();
         assert_eq!(v["type"], "request.progress");

@@ -134,6 +134,22 @@ fn blocking_err(e: tokio::task::JoinError) -> Error {
     Error::new(ErrorCode::Internal).with_source(e)
 }
 
+/// A folder's state in plain words, for the agent texts.
+pub fn folder_words(status: FolderStatus, files_indexed: u64, files_total: u64) -> String {
+    match status {
+        FolderStatus::Synced => "up to date".into(),
+        FolderStatus::SyncedWithErrors => "up to date (some files couldn't be read)".into(),
+        FolderStatus::Indexing | FolderStatus::Pending => {
+            format!("indexing {files_indexed} of {files_total} files")
+        }
+        FolderStatus::Scanning => "looking for changes".into(),
+        FolderStatus::Partial => "partly indexed (some folders couldn't be opened)".into(),
+        FolderStatus::Paused => "paused".into(),
+        FolderStatus::Unavailable => "not available (drive unplugged or folder moved)".into(),
+        FolderStatus::Error => "has a problem; open Selene Retrieval for details".into(),
+    }
+}
+
 impl EngineHandle {
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
@@ -339,20 +355,7 @@ impl EngineHandle {
     pub fn status_text(s: &EngineStatus) -> String {
         let mut t = s.summary.clone();
         for f in &s.folders {
-            let what = match f.status {
-                FolderStatus::Synced => "up to date".to_string(),
-                FolderStatus::SyncedWithErrors => "up to date (some files couldn't be read)".into(),
-                FolderStatus::Indexing | FolderStatus::Pending => {
-                    format!("indexing {} of {} files", f.files_indexed, f.files_total)
-                }
-                FolderStatus::Scanning => "looking for changes".into(),
-                FolderStatus::Partial => "partly indexed (some folders couldn't be opened)".into(),
-                FolderStatus::Paused => "paused".into(),
-                FolderStatus::Unavailable => {
-                    "not available (drive unplugged or folder moved)".into()
-                }
-                FolderStatus::Error => "has a problem; open Selene Retrieval for details".into(),
-            };
+            let what = folder_words(f.status, f.files_indexed, f.files_total);
             t.push_str(&format!("\n- {}: {what}", f.display_name));
         }
         if s.catch_up.is_some_and(|c| c.done < c.total) {
