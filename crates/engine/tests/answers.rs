@@ -1004,3 +1004,41 @@ async fn owner_question_gets_the_vector_store_and_a_query_path() {
     assert!(src.snippet.lines().count() <= (src.line_end - src.line_start + 1) as usize);
     e.drain().await;
 }
+
+/// MCP clients that supply their own writer still get the same checked places, gaps and usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn facts_only_implies_a_survey_and_finishes_without_a_writer() {
+    let t = tmp();
+    let plan =
+        r#"{"needs":["Where is the interval set?", "Can users override it?"],"exact":["HOUR"]}"#;
+    let report = r#"{"facts":[{"f":2,"l":"3","q":"sleep(HOUR);","t":"The scheduler sleeps one hour.","n":[1]}],"leads":[]}"#;
+    let (e, llm, id) = scheduler_repo(t.path(), "surveyfacts", &[plan, report]).await;
+    allow(&e, &id, "answer", true).await;
+    allow(&e, &id, "survey", true).await;
+    let out = e
+        .answer(
+            AnswerArgs {
+                question: "Can I change the scheduler interval?".into(),
+                facts_only: true,
+                thorough: Some(false),
+                ..AnswerArgs::default()
+            },
+            noop(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(out.facts_only);
+    assert!(
+        out.text
+            .contains("### src/scheduler.rs\n[1] :3-3 The scheduler sleeps one hour."),
+        "{}",
+        out.text
+    );
+    assert_eq!(out.missing.len(), 1);
+    assert!(out.missing[0].what.contains("Can users override it?"));
+    assert_eq!(out.coverage.unwrap().files_read, 3);
+    assert_eq!(llm.seen.lock().unwrap().len(), 2);
+    assert_eq!((out.input_tokens, out.output_tokens), (20, 10));
+    e.drain().await;
+}
