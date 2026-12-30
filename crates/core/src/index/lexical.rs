@@ -47,7 +47,8 @@ const MAX_QUERY_TOKENS: usize = 64;
 /// Lexical store knobs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LexConfig {
-    /// Writer heap (D6: 128–256 MB).
+    /// Writer heap (D6: 128–256 MB). A ceiling while documents are being added, not resident
+    /// memory: tantivy allocates it with a segment's first document and frees it at the commit.
     pub writer_heap_bytes: usize,
     pub writer_threads: usize,
     /// Query-time boost of the `path` field relative to `body`.

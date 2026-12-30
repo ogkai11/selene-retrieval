@@ -234,6 +234,25 @@ async fn watermark_is_committed_with_the_data() {
     assert_eq!(t.rows(None).await.unwrap(), before);
 }
 
+/// A table is created together with its watermark row. One left without it (a crash in an earlier
+/// version, which wrote the row afterwards) starts over instead of being corrupt forever.
+#[tokio::test]
+async fn a_table_never_stays_without_its_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = VectorStore::open(dir.path()).await.unwrap();
+    let open = || store.open_table("vec_x", 4, AnnConfig::default());
+    let t = open().await.unwrap();
+    assert_eq!(t.watermark().await.unwrap(), 0);
+    assert_eq!(t.version().await.unwrap(), 1, "one commit");
+    let raw = lancedb::connect(store.root().to_str().unwrap())
+        .execute()
+        .await
+        .unwrap();
+    let raw = raw.open_table("vec_x").execute().await.unwrap();
+    raw.delete("true").await.unwrap();
+    assert_eq!(open().await.unwrap().watermark().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn duplicate_files_do_not_cross_delete_and_reuse_vectors() {
     let env = Env::new(2, AnnConfig::default()).await;

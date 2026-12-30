@@ -51,6 +51,14 @@ const SENTINEL_FILL: &str = "~";
 /// Table config key: rows in the table when the ANN index was last trained.
 const CFG_ANN_TRAINED_ROWS: &str = "sr.ann_trained_rows";
 const VECTOR_INDEX_NAME: &str = "vector_idx";
+/// Budget of Lance's index cache (IVF partitions, scalar index pages), shared by every table of
+/// a store. Lance's default is 6 GiB, and nothing evicts below the budget, so an idle daemon would
+/// keep all of it. A partition of 16 384 rows takes about 12 MB at 384 dims and 22 MB at 1024, so
+/// 1 GiB holds every partition of about 1.4 M or 750 k chunks: searches of usual indexes never
+/// reload one, larger indexes reload cold partitions from the OS file cache.
+const INDEX_CACHE_BYTES: usize = 1 << 30;
+/// Budget of Lance's file metadata cache (Lance's default: 1 GiB).
+const METADATA_CACHE_BYTES: usize = 256 << 20;
 /// Text-hash / chunk-id lookups are batched (≤ 500 literals per filter, §0.A M2).
 const LOOKUP_BATCH: usize = 500;
 
@@ -228,7 +236,16 @@ impl VectorStore {
             .to_str()
             .ok_or_else(|| internal("lance root not unicode"))?
             .to_string();
-        let conn = guard::lance("lance connect", lancedb::connect(&uri).execute()).await?;
+        let session = Arc::new(lancedb::Session::new(
+            INDEX_CACHE_BYTES,
+            METADATA_CACHE_BYTES,
+            Arc::default(),
+        ));
+        let conn = guard::lance(
+            "lance connect",
+            lancedb::connect(&uri).session(session).execute(),
+        )
+        .await?;
         Ok(Self { conn, root })
     }
 
@@ -247,6 +264,8 @@ impl VectorStore {
             return Err(internal(format!("bad vector dims {dims}")));
         }
         let names = self.table_names().await?;
+        let new_sentinel =
+            || Ok::<_, Error>(reader(sentinel_batch(&table_schema(dims)?, dims, 0)?));
         let table = if names.iter().any(|n| n == name) {
             let t = guard::lance("lance open_table", self.conn.open_table(name).execute()).await?;
             let schema = guard::lance("lance schema", t.schema()).await?;
@@ -258,17 +277,19 @@ impl VectorStore {
                     )),
                 );
             }
+            // Earlier versions wrote the sentinel after creating the table; a crash in between
+            // left a table without one. Nothing else is in it: start at 0, everything replays.
+            if guard::lance("lance count_rows", t.count_rows(None)).await? == 0 {
+                guard::lance("lance add sentinel", t.add(new_sentinel()?).execute()).await?;
+            }
             t
         } else {
-            let schema = table_schema(dims)?;
-            let t = guard::lance(
+            // One commit: a crash leaves a whole table or none.
+            guard::lance(
                 "lance create_table",
-                self.conn.create_empty_table(name, schema.clone()).execute(),
+                self.conn.create_table(name, new_sentinel()?).execute(),
             )
-            .await?;
-            let sentinel = sentinel_batch(&schema, dims, 0)?;
-            guard::lance("lance add sentinel", t.add(reader(sentinel)).execute()).await?;
-            t
+            .await?
         };
         Ok(VectorTable {
             table,
