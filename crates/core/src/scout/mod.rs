@@ -1330,6 +1330,7 @@ impl<'a> Work<'a> {
                             *essential.entry(i).or_default() += 1;
                         }
                     }
+                    let leads = self.file_lookups(&pile, &texts, leads);
                     // Keep independent first looks ahead of follow-ups. Nothing
                     // suggested in final verification can start another wave.
                     if finishing || second || pile.iter().all(|i| self.claimed[i].via_lead_only) {
@@ -1461,6 +1462,68 @@ impl<'a> Work<'a> {
         }
         pile.sort_unstable();
         pile
+    }
+
+    /// A reader can ask for every occurrence of a literal in one of its own
+    /// files. The complete indexed text is already here. Resolve numbers
+    /// within the submitted pile and merge repeated hits by reading unit.
+    fn file_lookups(
+        &mut self,
+        pile: &[usize],
+        texts: &HashMap<FileId, FileText>,
+        leads: Vec<Lead>,
+    ) -> Vec<Lead> {
+        let mut other = Vec::new();
+        for lead in leads {
+            let Some((id, term)) = lead
+                .look_for
+                .split_once('#')
+                .and_then(|(id, term)| Some((id.trim().parse::<usize>().ok()?, term.trim())))
+            else {
+                other.push(lead);
+                continue;
+            };
+            let Some(i) = id
+                .checked_sub(1)
+                .filter(|i| pile.contains(i) && !term.is_empty())
+            else {
+                self.coverage.index_notes.push(format!(
+                    "Unverified follow-up: {} ({}).",
+                    lead.look_for, lead.why
+                ));
+                continue;
+            };
+            let card = self.map[i].card;
+            let source = &self.cards[card];
+            let needle = term.to_lowercase();
+            let path = self.name(card);
+            let mut last = None;
+            for (n, line) in &texts[&source.file].lines {
+                if !line.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let k = source.parts.partition_point(|p| p.last_line < *n);
+                if let Some(p) = source.parts.get(k)
+                    && p.first_line <= *n
+                    && last != Some(k)
+                {
+                    // Return ordinary locations so follow-up prioritization,
+                    // terminal gap reporting and deduplication work unchanged.
+                    last = Some(k);
+                    other.push(Lead {
+                        look_for: format!("{path}:{n}"),
+                        why: format!("{term} — {}", lead.why),
+                    });
+                }
+            }
+            if last.is_none() {
+                self.coverage.index_notes.push(format!(
+                    "No match for reader lead “{path}#{term}” ({}).",
+                    lead.why
+                ));
+            }
+        }
+        other
     }
 
     /// Only after all initial reads are complete can we tell which suggestions

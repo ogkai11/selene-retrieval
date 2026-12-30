@@ -1415,3 +1415,50 @@ async fn an_unusable_plan_is_retried_then_reported_with_the_whole_request() {
     );
     assert_eq!(m.requests(protocol::SWEEP).len(), 1);
 }
+
+#[tokio::test]
+async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_parts() {
+    let long: String = (1..=80)
+        .map(|n| match n {
+            1 => "entry point checks OriginalRule\n".to_string(),
+            79 => "exception also uses originalrule\n".to_string(),
+            _ => format!("ordinary unrelated line number {n}\n"),
+        })
+        .collect();
+    let s = shelf(&[("main.txt", &long), ("other.txt", "unrelated OriginalRule")]);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["entry point"]}"#.into();
+    m.read = Box::new(|pile| {
+        Ok(if pile.contains("entry point checks") {
+        r#"{"facts":[],"leads":[{"look_for":"1#OriginalRule"},{"look_for":"1#OriginalRule"},{"look_for":"1#absent"},{"look_for":"999#OriginalRule"}]}"#
+    } else {
+        r#"{"facts":[],"leads":[]}"#
+    }.into())
+    });
+    let out = run(&m, &cfg(), ask("entry point", Goal::Facts), &s)
+        .await
+        .unwrap();
+    let sent = m
+        .requests(protocol::READ)
+        .into_iter()
+        .map(|r| r.messages[1].content.clone())
+        .collect::<String>();
+    assert_eq!(sent.matches("entry point checks").count(), 1);
+    assert_eq!(sent.matches("79|exception").count(), 1);
+    assert!(!sent.contains("40|ordinary"));
+    assert!(!sent.contains("other.txt"));
+    assert_eq!(out.coverage.files_read, 1);
+    assert!(
+        out.coverage
+            .index_notes
+            .iter()
+            .any(|n| n.contains("main.txt#absent"))
+    );
+    assert!(
+        out.coverage
+            .index_notes
+            .iter()
+            .any(|n| n.contains("999#OriginalRule"))
+    );
+    assert!(!s.asked.lock().unwrap().iter().any(|q| q.contains('#')));
+}
