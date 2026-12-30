@@ -1406,16 +1406,35 @@ impl<'a> Work<'a> {
             .file
             .checked_sub(1)
             .filter(|i| pile.contains(i))
-            .map(|i| self.map[i].card)
-            .and_then(|card| Some((card, texts.get(&self.cards[card].file)?)))
-            .and_then(|(card, t)| Some((card, protocol::locate(t, &c.quote, c.lines)?)));
-        let Some((card, (a, b))) = place else {
+            .and_then(|i| {
+                let card = self.map[i].card;
+                let t = texts.get(&self.cards[card].file)?;
+                let mut end = i;
+                while pile.contains(&(end + 1))
+                    && self.map[end + 1].card == card
+                    && self.part(end).last_line.saturating_add(1) == self.part(end + 1).first_line
+                {
+                    end += 1;
+                }
+                let span = self.part(i).first_line..=self.part(end).last_line;
+                let excerpt = FileText {
+                    lines: t
+                        .lines
+                        .iter()
+                        .filter(|(n, _)| span.contains(n))
+                        .cloned()
+                        .collect(),
+                };
+                let at = protocol::locate(&excerpt, &c.quote, c.lines)?;
+                Some((card, at, span))
+            });
+        let Some((card, (a, b), span)) = place else {
             self.coverage.facts_refused += 1;
             return None;
         };
         // The reader's own range when it holds the words (it may cover the whole definition).
         let (line_start, line_end) = match c.lines {
-            Some((x, y)) if x <= a && b <= y && y - x <= 400 => (x, y),
+            Some((x, y)) if span.contains(&x) && span.contains(&y) && x <= a && b <= y => (x, y),
             _ => (a, b),
         };
         let card = &self.cards[card];
@@ -1833,6 +1852,11 @@ async fn read_pile(
     pieces: &[Piece],
     texts: &HashMap<FileId, FileText>,
 ) -> Result<(Vec<Claim>, Vec<Lead>)> {
+    // A single minified line can exceed a pile. Send every character with
+    // the original line number, and only count the pile if all replies parse.
+    let limit = desk.cfg.limits.read_part.max(1);
+    let mut claims = Vec::new();
+    let mut leads = Vec::new();
     let mut user = head.to_string();
     for p in pieces {
         let t = texts
@@ -1840,20 +1864,45 @@ async fn read_pile(
             .ok_or_else(|| Error::new(ErrorCode::FileUnreadable))?;
         let mut body = String::new();
         for (n, line) in &t.lines {
-            if (p.lines.0..=p.lines.1).contains(n) {
-                body.push_str(&format!("{n}|{line}\n"));
+            if !(p.lines.0..=p.lines.1).contains(n) {
+                continue;
             }
+            let mut remaining = line.as_str();
+            while let Some((end, _)) = remaining.char_indices().nth(limit) {
+                let (start, tail) = remaining.split_at(end);
+                let part = format!("{n}|{start}\n");
+                user.push_str(&p.wrap(&part));
+                let (c, l) = read_report(desk, user).await?;
+                claims.extend(c);
+                leads.extend(l);
+                user = head.to_string();
+                remaining = tail;
+            }
+            body.push_str(&format!("{n}|{remaining}\n"));
         }
         if body.is_empty() {
             return Err(Error::new(ErrorCode::FileUnreadable));
         }
-        user.push_str(&format!(
-            "<file n=\"{}\" path=\"{}\">\n{}</file>\n\n",
-            p.n,
-            p.name,
-            fence(&body)
-        ));
+        user.push_str(&p.wrap(&body));
     }
+    let (c, l) = read_report(desk, user).await?;
+    claims.extend(c);
+    leads.extend(l);
+    Ok((claims, leads))
+}
+
+impl Piece {
+    fn wrap(&self, body: &str) -> String {
+        format!(
+            "<file n=\"{}\" path=\"{}\">\n{}</file>\n\n",
+            self.n,
+            self.name,
+            fence(body)
+        )
+    }
+}
+
+async fn read_report(desk: &Desk<'_>, mut user: String) -> Result<(Vec<Claim>, Vec<Lead>)> {
     user.push_str("Reply with one JSON object.");
     let mut last = Error::new(ErrorCode::ProviderRequest).with_detail("unreadable report");
     for _ in 0..2 {

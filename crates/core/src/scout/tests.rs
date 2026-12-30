@@ -110,7 +110,7 @@ impl LlmProvider for Models {
 /// Long enough for every file of [`repo`] to be one part.
 const PART: usize = 400;
 
-/// Files in memory; search = files containing any word of the query, exact = literal lines.
+/// Files in memory; search = files containing the query, exact = literal lines.
 struct Shelf {
     cards: Vec<Card>,
     texts: HashMap<FileId, FileText>,
@@ -183,8 +183,8 @@ impl Library for Shelf {
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> BoxFuture<'a, Result<Vec<Found>>> {
         Box::pin(async move {
             self.asked.lock().unwrap().push(query.to_string());
-            let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-            Ok(self.lines_with(|l| words.iter().any(|w| l.contains(w.as_str())), limit))
+            let phrase = query.to_lowercase();
+            Ok(self.lines_with(|l| l.contains(&phrase), limit))
         })
     }
     fn exact<'a>(
@@ -803,8 +803,17 @@ async fn a_long_file_is_read_only_where_it_matters() {
         .collect();
     // The graded part, the searched part, and later exactly the part the lead named by line.
     assert_eq!(reads.len(), 3);
-    assert!(reads[0].contains("1|pub fn step_1()") && !reads[0].contains("step_20()"));
-    assert!(reads[1].contains("20|pub fn step_20()") && !reads[1].contains("step_60()"));
+    // Search does not wait for the grader, so either of the first two may finish first.
+    assert!(
+        reads[..2]
+            .iter()
+            .any(|r| r.contains("1|pub fn step_1()") && !r.contains("step_20()"))
+    );
+    assert!(
+        reads[..2]
+            .iter()
+            .any(|r| r.contains("20|pub fn step_20()") && !r.contains("step_60()"))
+    );
     assert!(reads[2].contains("60|pub fn step_60()") && !reads[2].contains("step_1()"));
     assert!(reads[2].contains("the last step"));
     assert_eq!(
@@ -971,4 +980,47 @@ async fn a_search_selects_small_passages_and_a_grade_selects_the_whole_section()
     for n in 1..=80 {
         assert_eq!(sent.matches(&format!("{n}|fn step{n}()")).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn oversized_lines_are_split_without_losing_the_tail() {
+    let line = "é".repeat(300) + " last words here";
+    let s = shelf(&[("notes.md", &line)]);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["last words here"]}"#.into();
+    let mut config = cfg();
+    config.limits.read_part = 100;
+    let out = run(&m, &config, ask("last words here", Goal::Facts), &s)
+        .await
+        .unwrap();
+    let reads = m.requests(protocol::READ);
+    assert_eq!(reads.len(), 4);
+    assert_eq!(
+        reads
+            .iter()
+            .map(|r| r.messages[1].content.matches('é').count())
+            .sum::<usize>(),
+        300
+    );
+    assert!(reads[3].messages[1].content.contains("1| last words here"));
+    assert_eq!(out.coverage.files_read, 1);
+}
+
+#[tokio::test]
+async fn a_broad_literal_still_has_an_independent_search_route() {
+    let text = "repeated word\n".repeat(EXACT_LINES + 1);
+    let s = shelf(&[("notes.md", &text)]);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["nothing"],"exact":["repeated word"]}"#.into();
+    let out = run(&m, &cfg(), ask("other", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert!(
+        s.asked
+            .lock()
+            .unwrap()
+            .contains(&"repeated word".to_string())
+    );
+    assert_eq!(out.coverage.files_read, 1);
+    assert!(out.coverage.index_notes[0].contains("repeated word"));
 }

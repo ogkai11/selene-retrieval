@@ -690,7 +690,7 @@ fn missing_line(m: &sr_engine::answers::Missing) -> String {
 
 /// What a thorough answer looked at, in one line. Counted by the engine, not claimed by a model.
 fn coverage_line(c: &sr_engine::answers::Coverage) -> String {
-    if c.files_considered == 0 {
+    if c.files_considered == 0 && c.files_read == 0 && c.not_read.is_empty() {
         return format!(
             "Looked at the passages {} searches found; {} files are in the folders.",
             c.searches, c.files_in_scope
