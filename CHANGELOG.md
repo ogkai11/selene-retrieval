@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A bad file list reply could make thousands of passages look like failed reads. The survey now keeps valid picks, retries uncertain entries once and distinguishes incomplete list reviews from unread selections. A follow-up can no longer suppress an independent request for the same evidence.
 - Only one background service runs per user, also when several AI apps start at the same moment, when the service is just stopping, or when it is slow to start.
 - macOS: an AI app that connected in the instant the service started could be told that the connection is not safe.
 - macOS: folders no longer turn "not available" after a restart of the Mac. A disk is recognised by its own id instead of the number macOS gives it when it is mounted.
