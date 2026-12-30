@@ -32,6 +32,7 @@ pub(super) struct Nomination {
 #[derive(Default)]
 pub(super) struct Graded {
     pub picks: Vec<Nomination>,
+    pub inspect: Vec<usize>,
     pub unassessed: Vec<Range<usize>>,
 }
 
@@ -42,12 +43,24 @@ impl Graded {
         desk: &Desk<'_>,
         head: &str,
         rows: &[&'a Row],
+        paths: bool,
     ) -> Result<Vec<&'a Row>> {
         let mut text = String::new();
-        let mut previous = None;
+        let mut previous: Option<&Row> = None;
         for (k, row) in rows.iter().enumerate() {
-            text.push_str(&row.line(k + 1, previous));
-            previous = Some(row.card);
+            if paths {
+                let name = match (
+                    previous.and_then(|r| r.name.rsplit_once('/')),
+                    row.name.rsplit_once('/'),
+                ) {
+                    (Some((a, _)), Some((b, file))) if a == b => format!("./{file}"),
+                    _ => row.name.clone(),
+                };
+                text.push_str(&format!("{} {name}\n", k + 1));
+            } else {
+                text.push_str(&row.line(k + 1, previous.map(|r| r.card)));
+            }
+            previous = Some(row);
         }
         let user = format!(
             "{head}\n{}</files>\n\nUse only IDs 1 through {} from this list. Reply with one JSON object.",
@@ -58,7 +71,11 @@ impl Graded {
             .ask(Ask {
                 who: Who::Sweeper,
                 purpose: Purpose::Survey,
-                system: protocol::SWEEP,
+                system: if paths {
+                    protocol::PATHS
+                } else {
+                    protocol::SWEEP
+                },
                 user,
                 max_tokens: SWEEP_TOKENS,
                 effort: Effort::Low,
@@ -72,7 +89,7 @@ impl Graded {
                 None
             }
         };
-        let Some(grades) = grades else {
+        let Some(mut grades) = grades else {
             tracing::warn!(target: "sr_core::scout", rows = rows.len(), "no usable file list response");
             return Ok(rows.to_vec());
         };
@@ -85,6 +102,12 @@ impl Graded {
                 });
             }
         }
+        if paths {
+            self.inspect
+                .extend(grades.inspect.iter().map(|n| rows[n - 1].card));
+        } else if !grades.inspect.is_empty() {
+            grades.retry.extend(grades.inspect);
+        }
         if !grades.retry.is_empty() {
             tracing::warn!(target: "sr_core::scout", rows = rows.len(), uncertain = grades.retry.len(), "invalid file list nominations");
         }
@@ -94,10 +117,20 @@ impl Graded {
 
 /// One repair pass at most. When an ID is ambiguous, split the affected batch
 /// to localise any further failure. Stay in the original grader's concurrency slot.
-pub(super) async fn grade(desk: &Desk<'_>, head: String, rows: Vec<Row>) -> Result<Graded> {
+pub(super) async fn grade(
+    desk: &Desk<'_>,
+    head: String,
+    rows: Vec<Row>,
+    paths: bool,
+) -> Result<Graded> {
     let mut out = Graded::default();
     let all: Vec<_> = rows.iter().collect();
-    let retry = out.collect(desk, &head, &all).await?;
+    let retry = out.collect(desk, &head, &all, paths).await?;
+    if paths {
+        // If a compact list fails, grade the affected rows with the full outlines.
+        out.inspect.extend(retry.iter().map(|r| r.card));
+        return Ok(out);
+    }
     if !retry.is_empty() {
         let size = if retry.len() == all.len() {
             retry.len().div_ceil(2)
@@ -105,7 +138,7 @@ pub(super) async fn grade(desk: &Desk<'_>, head: String, rows: Vec<Row>) -> Resu
             retry.len()
         };
         for group in retry.chunks(size) {
-            let failed = out.collect(desk, &head, group).await?;
+            let failed = out.collect(desk, &head, group, false).await?;
             out.unassessed
                 .extend(failed.iter().map(|r| r.section.clone()));
         }

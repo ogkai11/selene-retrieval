@@ -94,7 +94,22 @@ fn sections(
 /// lines to the map. A grade can request a particular line range or the best
 /// local match within the entry. Both use the same ids for deduplication and follow-ups.
 pub fn passages(ext: &str, file: &FileText, section: usize, summary: usize) -> Vec<Part> {
+    aligned_passages(ext, file, section, summary, std::iter::empty())
+}
+
+/// Partition on indexed chunk edges as well as section boundaries. A hit then
+/// opens exactly the lines the embedder saw, without also opening the tail of
+/// the preceding chunk and the start of the next one. Overlap stays shared.
+pub fn aligned_passages(
+    ext: &str,
+    file: &FileText,
+    section: usize,
+    summary: usize,
+    chunks: impl Iterator<Item = (u32, u32)>,
+) -> Vec<Part> {
     const PASSAGE: usize = 720;
+    let cuts: std::collections::HashSet<_> =
+        chunks.flat_map(|(a, b)| [a, b.saturating_add(1)]).collect();
     let mut lines = file.lines.iter().peekable();
     let mut out: Vec<Part> = Vec::new();
     for group in sections(ext, file, section, summary, true) {
@@ -102,6 +117,7 @@ pub fn passages(ext: &str, file: &FileText, section: usize, summary: usize) -> V
         while let Some((n, line)) = lines.next_if(|(n, _)| *n <= group.last_line) {
             let chars = line.chars().count() + 7;
             if !first
+                && !cuts.contains(n)
                 && let Some(last) = out.last_mut()
                 && last.chars + chars <= PASSAGE
             {

@@ -439,6 +439,15 @@ impl Desk<'_> {
                     let output = resp
                         .output_tokens
                         .map_or_else(|| (resp.text.len() as u64).div_ceil(4), u64::from);
+                    let stage = match who {
+                        Who::Lead => "lead",
+                        Who::Sweeper if system == protocol::PATHS => "paths",
+                        Who::Sweeper => "outlines",
+                        Who::Reader if user.contains("<already_reported>") => "second",
+                        Who::Reader if user.contains("<look_for>") => "follow",
+                        Who::Reader => "read",
+                    };
+                    tracing::info!(target: "sr_core::scout", stage, input, output, bytes = sent, "survey usage");
                     if let Ok(mut s) = self.spent.lock() {
                         s.calls += 1;
                         if who == Who::Lead {
@@ -810,9 +819,14 @@ impl<'a> Work<'a> {
         progress(Phase::Looking {
             files: self.cards.len(),
         });
-        // Start grading alongside planning and local retrieval. Keep a slot for the plan.
+        let first = self.lib.search(self.req.text, SEARCH_HITS).await?;
+        self.coverage.searches += 1;
+        self.plan = self.make_plan(&first).await?;
+        self.note_found(&first);
+        // Every grader gets the same scope from the plan. Local searches and
+        // ranking overlap the complete path or outline review.
         let mut sweep = if self.desk.cfg.wide && !read_all {
-            self.sweep()
+            self.sweep(self.plan.progressive, None)
         } else {
             Sweep::default()
         };
@@ -822,7 +836,7 @@ impl<'a> Work<'a> {
             let prepare = self.prepare();
             tokio::pin!(prepare);
             loop {
-                sweep.fill(parallel - 1);
+                sweep.fill(parallel);
                 tokio::select! {
                     result = &mut prepare => { result?; break; }
                     Some(g) = sweep.running.next(), if !sweep.running.is_empty() => graded.push(g?),
@@ -830,7 +844,7 @@ impl<'a> Work<'a> {
             }
         }
         for g in graded {
-            self.apply_grades(g);
+            self.apply_grades(g, &mut sweep);
         }
         if self.desk.cfg.wide {
             if read_all {
@@ -845,11 +859,8 @@ impl<'a> Work<'a> {
     }
 
     async fn prepare(&mut self) -> Result<()> {
-        let first = self.lib.search(self.req.text, SEARCH_HITS).await?;
-        self.coverage.searches += 1;
-        self.plan = self.make_plan(&first).await?;
-        self.note_found(&first);
         let mut searches = self.plan.searches.clone();
+        searches.retain(|q| q != self.req.text);
         for need in &self.plan.needs {
             if need != self.req.text && !searches.contains(need) {
                 searches.push(need.clone());
@@ -920,6 +931,7 @@ impl<'a> Work<'a> {
         }
         // The request itself is the one need: the survey still runs, only less directed.
         Ok(Plan {
+            progressive: false,
             intent: String::new(),
             needs: vec![self.req.text.trim().chars().take(400).collect()],
             searches: Vec::new(),
@@ -969,24 +981,43 @@ impl<'a> Work<'a> {
 
     /// Keep a path on the first line of each file and each batch. Continuations need
     /// only their own number and outline. Never drop the tail of a large map.
-    fn sweep(&self) -> Sweep<'a> {
+    fn sweep(&self, paths: bool, expand: Option<&BTreeSet<usize>>) -> Sweep<'a> {
         let limits = self.desk.cfg.limits;
-        let mut starts: Vec<_> = (0..self.map.len())
-            .filter(|&i| !self.part(i).continuation)
-            .collect();
-        let per_line = (limits.outlines / starts.len().max(1)).clamp(28, 420);
-        starts.push(self.map.len());
         let mut parts: Vec<(usize, Vec<Row>)> = Vec::new();
-        for ends in starts.windows(2) {
-            let section = ends[0]..ends[1];
+        let mut sections = Vec::new();
+        for (card, &start) in self.starts.iter().enumerate() {
+            if expand.is_some_and(|set| !set.contains(&card)) {
+                continue;
+            }
+            let end = start + self.cards[card].parts.len();
+            if start == end {
+                continue;
+            }
+            let mut a = start;
+            if !paths {
+                for i in start + 1..end {
+                    if !self.part(i).continuation {
+                        sections.push(a..i);
+                        a = i;
+                    }
+                }
+            }
+            sections.push(a..end);
+        }
+        let per_line = (limits.outlines / sections.len().max(1)).clamp(28, 420);
+        for section in sections {
             let spot = self.map[section.start];
-            let p = self.part(section.start);
-            let outline: String = p.outline.chars().take(per_line).collect();
-            let outline = format!(
-                "{}-{} {outline}",
-                p.first_line,
-                self.part(section.end - 1).last_line
-            );
+            let outline = if paths {
+                String::new()
+            } else {
+                let p = self.part(section.start);
+                let outline: String = p.outline.chars().take(per_line).collect();
+                format!(
+                    "{}-{} {outline}",
+                    p.first_line,
+                    self.part(section.end - 1).last_line
+                )
+            };
             let row = Row {
                 section,
                 card: spot.card,
@@ -1006,13 +1037,18 @@ impl<'a> Work<'a> {
             parts.push((row.line(1, None).len(), vec![row]));
         }
         let n = parts.len();
-        let head = format!("{}{}", block("request", self.req.text), self.context);
+        let head = format!(
+            "{}{}{}",
+            block("request", self.req.text),
+            self.context,
+            block("needs", &numbered(&self.plan.needs))
+        );
         let mut sweep = Sweep::default();
         for (k, (_, rows)) in parts.into_iter().enumerate() {
             let prefix = format!("{head}<files part=\"{} of {n}\">", k + 1);
             sweep
                 .waiting
-                .push_back(Box::pin(grading::grade(self.desk, prefix, rows)));
+                .push_back(Box::pin(grading::grade(self.desk, prefix, rows, paths)));
         }
         sweep
     }
@@ -1050,7 +1086,13 @@ impl<'a> Work<'a> {
         self.parts_at(card, Some(lines))
     }
 
-    fn apply_grades(&mut self, graded: Graded) {
+    fn apply_grades(&mut self, graded: Graded, sweep: &mut Sweep<'a>) {
+        if !graded.inspect.is_empty() {
+            let expand = graded.inspect.into_iter().collect();
+            sweep
+                .waiting
+                .extend(self.sweep(false, Some(&expand)).waiting);
+        }
         self.unassessed
             .extend(graded.unassessed.into_iter().flatten());
         for grading::Nomination {
@@ -1239,7 +1281,7 @@ impl<'a> Work<'a> {
             sweep.fill(parallel - readers);
             let step = tokio::select! {
                 Some(g) = sweep.running.next(), if !sweep.running.is_empty() => {
-                    self.apply_grades(g?);
+                    self.apply_grades(g?, &mut sweep);
                     continue;
                 }
                 Some(step) = running.next(), if !running.is_empty() => step,

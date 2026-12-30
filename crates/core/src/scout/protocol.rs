@@ -10,6 +10,7 @@ use super::FileText;
 use crate::answer::extract_json;
 
 pub(super) const PLAN: &str = include_str!("prompts/plan.md");
+pub(super) const PATHS: &str = include_str!("prompts/paths.md");
 pub(super) const SWEEP: &str = include_str!("prompts/sweep.md");
 pub(super) const READ: &str = include_str!("prompts/read.md");
 const DECIDE: &str = include_str!("prompts/decide.md");
@@ -70,6 +71,9 @@ pub(super) fn decide(answer: bool, rounds_left: u32) -> String {
 /// What the lead wants to find out.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    /// A planner may ask to review paths first, expanding unclear ones.
+    #[serde(default)]
+    pub progressive: bool,
     pub intent: String,
     pub needs: Vec<String>,
     pub searches: Vec<String>,
@@ -156,6 +160,7 @@ fn strings(v: Option<&Value>, max: usize, max_chars: usize) -> Vec<String> {
 pub(super) fn parse_plan(text: &str) -> Option<Plan> {
     let v = extract_json(text)?;
     let plan = Plan {
+        progressive: v.get("map").and_then(Value::as_str) == Some("progressive"),
         intent: v
             .get("intent")
             .and_then(Value::as_str)
@@ -180,6 +185,7 @@ pub(super) struct Pick {
 #[derive(Default)]
 pub(super) struct Grades {
     pub picks: [Vec<Pick>; 3],
+    pub inspect: std::collections::BTreeSet<usize>,
     /// One-based IDs. An unknown ID could refer to any row in this request.
     pub retry: std::collections::BTreeSet<usize>,
 }
@@ -194,7 +200,9 @@ fn location(range: &str) -> Option<(u32, u32)> {
 pub(super) fn parse_sweep(text: &str, rows: usize) -> Option<Grades> {
     let v = extract_json(text)?;
     let keys = ["must", "likely", "maybe"];
-    if !keys.iter().any(|k| v.get(k).is_some_and(Value::is_array)) {
+    if !keys.iter().any(|k| v.get(k).is_some_and(Value::is_array))
+        && !v.get("inspect").is_some_and(Value::is_array)
+    {
         return None;
     }
     let mut out = Grades::default();
@@ -242,6 +250,23 @@ pub(super) fn parse_sweep(text: &str, rows: usize) -> Option<Grades> {
                 }
             }
             picks.push(Pick { entry, lines: None });
+        }
+    }
+    if let Some(ids) = v.get("inspect").filter(|v| !v.is_null()) {
+        if let Some(ids) = ids.as_array() {
+            for id in ids {
+                let n = id
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .or_else(|| id.as_str()?.trim().parse().ok());
+                if let Some(n) = n.filter(|n| (1..=rows).contains(n)) {
+                    out.inspect.insert(n);
+                } else {
+                    ambiguous = true;
+                }
+            }
+        } else {
+            ambiguous = true;
         }
     }
     if ambiguous {

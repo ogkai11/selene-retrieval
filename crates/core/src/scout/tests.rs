@@ -10,6 +10,8 @@ type Model = Box<dyn Fn(&str) -> Result<String> + Send + Sync>;
 /// Answers by role.
 struct Models {
     plan: String,
+    /// Path list → direct nominations and requests for outlines.
+    paths: Model,
     /// Map part → grades JSON.
     sweep: Model,
     /// Reader's pile → report JSON.
@@ -23,6 +25,7 @@ impl Models {
     fn new(decide: &[&str]) -> Self {
         Self {
             plan: r#"{"intent":"make paused folders visible","needs":["Where is a paused folder checked?","Which text says it?"],"searches":["folder paused state"],"exact":["paused_at"]}"#.into(),
+            paths: Box::new(|_| Ok(r#"{"inspect":[]}"#.into())),
             sweep: Box::new(|_| Ok(r#"{"must":[],"likely":[],"maybe":[]}"#.into())),
             read: Box::new(|_| Ok(r#"{"facts":[],"leads":[]}"#.into())),
             decide: Mutex::new(decide.iter().rev().map(|s| (*s).to_string()).collect()),
@@ -76,6 +79,8 @@ impl LlmProvider for Models {
             let (system, user) = (&req.messages[0].content, &req.messages[1].content);
             let text = if system == protocol::PLAN {
                 self.plan.clone()
+            } else if system == protocol::PATHS {
+                (self.paths)(user)?
             } else if system == protocol::SWEEP {
                 (self.sweep)(user)?
             } else if system == protocol::READ {
@@ -1297,4 +1302,98 @@ async fn an_early_follow_up_cannot_consume_a_later_independent_request() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn progressive_review_keeps_search_and_direct_and_expanded_picks_independent() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["paused_at"],"map":"progressive"}"#.into();
+    m.paths = Box::new(|map| {
+        assert!(map.contains("1 docs/rules.md\n"));
+        assert!(map.contains("2 src/pause.rs\n3 ./status.rs\n4 ./unrelated.rs\n"));
+        assert!(map.contains("<needs>") && map.contains("paused_at"));
+        Ok(r#"{"maybe":[1],"inspect":[3,4]}"#.into())
+    });
+    m.sweep = Box::new(|map| {
+        assert!(map.contains("1 src/status.rs 1-3 line"));
+        assert!(map.contains("2 src/unrelated.rs 1-1 add"));
+        assert!(!map.contains("docs/rules.md") && !map.contains("src/pause.rs"));
+        Ok(r#"{"must":["1:2"]}"#.into())
+    });
+    let out = run(&m, &cfg(), ask("find it", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_considered, 4);
+    assert_eq!(out.coverage.files_read, 3);
+    assert_eq!(out.coverage.searches, 2);
+    assert!(out.coverage.not_read.is_empty());
+    assert_eq!(
+        out.looked_at
+            .iter()
+            .map(|l| (l.part.as_str(), l.grade))
+            .collect::<Vec<_>>(),
+        [
+            ("docs/rules.md", Some(2)),
+            ("src/pause.rs", None),
+            ("src/status.rs", Some(0))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn uncertain_path_review_falls_back_to_all_affected_outlines() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
+    m.paths = Box::new(|_| Ok(r#"{"must":[1],"inspect":[999]}"#.into()));
+    m.sweep = Box::new(|map| {
+        assert!(map.contains("1 docs/rules.md ") && map.contains("4 src/unrelated.rs "));
+        Ok(r#"{"likely":[4]}"#.into())
+    });
+    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_read, 2);
+    assert_eq!(out.coverage.files_considered, 4);
+    assert!(out.coverage.not_read.is_empty());
+    assert_eq!(m.requests(protocol::PATHS).len(), 1);
+    assert_eq!(m.requests(protocol::SWEEP).len(), 1);
+}
+
+#[tokio::test]
+async fn overlapping_indexed_ranges_are_delivered_once_without_unrelated_neighbors() {
+    let text = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
+    let mut s = shelf(&[("lines.txt", &text)]);
+    let file = s.cards[0].file;
+    s.cards[0].parts = outline::aligned_passages(
+        "txt",
+        &s.texts[&file],
+        20_000,
+        420,
+        [(1, 3), (4, 8), (7, 10), (11, 12)].into_iter(),
+    );
+    let spans: Vec<_> = s.cards[0]
+        .parts
+        .iter()
+        .map(|p| (p.first_line, p.last_line))
+        .collect();
+    assert_eq!(spans, [(1, 3), (4, 6), (7, 8), (9, 10), (11, 12)]);
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["no matching query"]}"#.into();
+    m.sweep = Box::new(|_| Ok(r#"{"must":["1:4-8","1:7-10"]}"#.into()));
+    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
+        .await
+        .unwrap();
+    let reads = m.requests(protocol::READ);
+    assert_eq!(reads.len(), 1);
+    let sent = &reads[0].messages[1].content;
+    for n in 1..=12 {
+        assert_eq!(
+            sent.matches(&format!("{n}|line {n}\n")).count(),
+            usize::from((4..=10).contains(&n))
+        );
+    }
+    assert!(out.coverage.not_read.is_empty());
+    assert_eq!(out.coverage.files_read_in_part, 1);
 }

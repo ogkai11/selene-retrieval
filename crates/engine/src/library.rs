@@ -18,7 +18,7 @@ use sr_catalog::repo::{files, folders, status};
 use sr_common::Result;
 use sr_common::error::Error;
 use sr_common::ids::{ContentHash, FileId, FolderId};
-use sr_core::scout::outline::passages;
+use sr_core::scout::outline::aligned_passages;
 use sr_core::scout::{Card, FileText, Focus, Found, Library, Part};
 
 use crate::EngineHandle;
@@ -124,7 +124,13 @@ impl ScopeLibrary {
                 let ext = exts.get(&id).map(|x| x.1.as_str()).unwrap_or_default();
                 (
                     id,
-                    passages(ext, &rebuild(&pieces), PART_CHARS, OUTLINE_CHARS),
+                    aligned_passages(
+                        ext,
+                        &rebuild(&pieces),
+                        PART_CHARS,
+                        OUTLINE_CHARS,
+                        pieces.iter().map(piece_lines),
+                    ),
                 )
             })
             .await?;
@@ -399,6 +405,16 @@ fn rebuild(pieces: &[TextPiece]) -> FileText {
     FileText { lines }
 }
 
+/// Chunk offsets are exclusive at the end. A trailing newline belongs
+/// to the line it closes, even when the next chunk overlaps that line.
+fn piece_lines(piece: &TextPiece) -> (u32, u32) {
+    let text = piece.text.strip_suffix('\n').unwrap_or(&piece.text);
+    (
+        piece.line_start,
+        piece.line_start.saturating_add(count_lines(text)),
+    )
+}
+
 fn count_lines(s: &str) -> u32 {
     u32::try_from(s.bytes().filter(|b| *b == b'\n').count()).unwrap_or(u32::MAX)
 }
@@ -553,6 +569,13 @@ mod tests {
             line_start,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn passage_edges_match_inclusive_chunk_lines() {
+        assert_eq!(piece_lines(&piece(0, 9, "a\r\nb\r\n")), (9, 10));
+        assert_eq!(piece_lines(&piece(0, 9, "a\n\n")), (9, 10));
+        assert_eq!(piece_lines(&piece(0, 9, "a\nb")), (9, 10));
     }
 
     #[test]
