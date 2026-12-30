@@ -8,7 +8,7 @@
 //!   `read_file` steps through the same `SandboxFs` checks and secret denylist as app-RPC
 //!   `files.read`. When the search finds nothing close (R-UX18) the provider is not called.
 //! * **Survey** (`sr_core::scout`): deeper answers and the Prompt Enhancer. Every file is looked
-//!   at, the ones that matter are read in full, every fact is checked, gaps are named.
+//!   at, selected passages are read in full, every fact is checked, gaps are named.
 //! * **Consent.** The remote provider's egress gate refuses until the user allowed "answers" or
 //!   "better prompts" (page 22); the refusal is `PrivacyBlocked` with the AllowRemote action, and
 //!   the app is told through `consent.needed`. The file list and whole files are a consent of
@@ -52,10 +52,6 @@ pub type Report = Arc<dyn Fn(RequestStep) + Send + Sync>;
 /// Shown with a result that had to do without the survey consent.
 pub const NARROW_NOTE: &str = "Only passages that matched a search were used. For complete results, allow Selene Retrieval to look at your file list and read the files that matter (the app asks, or Providers & Keys).";
 
-/// Longest thorough answer: AI apps end a tool call after a few minutes.
-const ANSWER_TIME: Duration = Duration::from_secs(170);
-/// Longest prompt: it is written in our own window, so completeness goes first.
-const PROMPT_TIME: Duration = Duration::from_secs(240);
 /// Prompts kept for a next step.
 const THREADS: usize = 16;
 /// An unfinished prompt is forgotten after this long without a reply.
@@ -491,11 +487,6 @@ impl EngineHandle {
             wide,
             parallel: slot.parallel,
             max_rounds,
-            deadline: if purpose == Purpose::Enhance {
-                PROMPT_TIME
-            } else {
-                ANSWER_TIME
-            },
             egress: EgressCtx {
                 collection_id: Some(self.inner().default_collection.to_string()),
                 client_id,

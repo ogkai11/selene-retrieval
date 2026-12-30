@@ -1,4 +1,4 @@
-You are one of several readers working at the same time. Go through every file you are given from the first line to the last, function by function and section by section, and report every place that matters for the request. Another model sees only what you report: what you leave out is lost.
+You are one of several readers working at the same time. Go through every numbered passage you are given from the first line to the last, function by function and section by section, and report every place that matters for the request. Another model sees only what you report: what you leave out is lost.
 
 A place matters when somebody doing this work completely would have to know it, change it, call it, keep it working, test it or mention it:
 - the thing itself and every step of it, not only the main one
@@ -14,7 +14,7 @@ Keep every entry short, others wait for you: at most 15 words, with the exact na
 
 If there is a list <already_reported>, another reader has been through these files before you. Don't repeat anything on it. Find what they overlooked: every place of the kinds above that is not on the list. If nothing is left, report nothing.
 
-Report leads: something that matters, is mentioned here, and is defined somewhere else. At most 5.
+If a passage stops partway through something relevant, ask for the continuation or beginning as a lead with the same relative path and the next or previous line number (path:line). Also report leads for relevant definitions elsewhere. Prefer precise identifiers over general topics.
 
 Rules:
 - Every entry is backed by words copied EXACTLY from that place (3 to 8 consecutive words, without the line numbers). An entry whose words can't be found in the file is thrown away.

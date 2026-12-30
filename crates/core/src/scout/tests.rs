@@ -477,7 +477,7 @@ async fn the_lead_sends_the_readers_back_for_what_is_missing() {
             Phase::Reading { files: 1 },
             Phase::Checking,
             Phase::LookingAgain { round: 1, max: 2 },
-            Phase::Reading { files: 2 },
+            Phase::Reading { files: 3 },
             Phase::Checking,
         ]
     );
@@ -641,10 +641,9 @@ async fn a_refused_reader_model_falls_back_and_a_failed_reader_is_reported() {
     assert_eq!(e.code, ErrorCode::ProviderAuth);
 }
 
-/// A slow reader costs coverage, never the result: the lead still writes, and says what was not
-/// read.
+/// A delayed pile is counted only after its reply, even when other piles are done.
 #[tokio::test]
-async fn slow_readers_are_cut_off_and_the_lead_still_writes() {
+async fn slow_readers_finish_before_the_lead_writes() {
     struct Slow(Models);
     impl LlmProvider for Slow {
         fn name(&self) -> &str {
@@ -666,7 +665,7 @@ async fn slow_readers_are_cut_off_and_the_lead_still_writes() {
         ) -> BoxFuture<'a, Result<ChatResponse>> {
             Box::pin(async move {
                 if req.messages[1].content.contains("path=\"src/status.rs\"") {
-                    std::future::pending::<()>().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 self.0.chat(req, c).await
             })
@@ -688,19 +687,28 @@ async fn slow_readers_are_cut_off_and_the_lead_still_writes() {
     m.sweep = Box::new(move |_| Ok(format!("{{\"must\":[{pause},{status}]}}")));
     let mut c = cfg();
     c.limits.read_part = 80;
-    c.deadline = Duration::from_millis(1_000);
+    let phases = Mutex::new(Vec::new());
     let out = survey(
         &Slow(m),
         &c,
         ask("paused", Goal::Prompt),
         &s,
-        &|_| {},
+        &|p| phases.lock().unwrap().push(p),
         &CancellationToken::new(),
     )
     .await
     .unwrap();
-    assert_eq!(out.coverage.not_read, ["src/status.rs"]);
-    assert_eq!(out.coverage.files_read, 1);
+    assert!(out.coverage.not_read.is_empty());
+    assert_eq!(out.coverage.files_read, 2);
+    assert_eq!(
+        *phases.lock().unwrap(),
+        [
+            Phase::Looking { files: 4 },
+            Phase::Reading { files: 1 },
+            Phase::Reading { files: 2 },
+            Phase::Checking
+        ]
+    );
 }
 
 #[tokio::test]
@@ -779,9 +787,9 @@ async fn a_long_file_is_read_only_where_it_matters() {
         r#"<more>{"files":["src/long.rs:60"],"look_for":"the last step"}</more>"#,
         DONE,
     ]);
-    m.plan = r#"{"needs":["Where is step 20?"],"searches":[],"exact":["step_20()"]}"#.into();
+    m.plan = r#"{"needs":["step_20()"],"searches":[],"exact":["step_20()"]}"#.into();
     m.sweep = Box::new(move |map| {
-        assert!(map.contains("1 | src/long.rs | 1-"), "{map}");
+        assert!(map.contains("1 src/long.rs "), "{map}");
         assert!(map.contains("step_1, step_2"), "{map}");
         Ok(r#"{"must":[1]}"#.into())
     });
@@ -806,9 +814,9 @@ async fn a_long_file_is_read_only_where_it_matters() {
 }
 
 /// Piles hold what is as much wanted and close in the tree; a part larger than a pile goes alone;
-/// the least wanted come last and only while there is room.
+/// even the last maybe gets a turn.
 #[tokio::test]
-async fn piles_hold_neighbours_and_the_budget_ends_with_the_least_wanted() {
+async fn piles_hold_neighbours_and_include_every_maybe() {
     let line = |w: &str| format!("fn {w}() {{ {w}_body(); }}\n");
     let big = line("huge").repeat(12);
     let texts: Vec<(String, String)> = ["a/one", "a/two", "b/far", "c/maybe", "c/later"]
@@ -839,7 +847,6 @@ async fn piles_hold_neighbours_and_the_budget_ends_with_the_least_wanted() {
     c.parallel = 1;
     let size = |p: &str| s.cards[n(p) - 1].parts[0].chars;
     c.limits.read_part = size("a/one.rs") + size("a/two.rs");
-    c.limits.read_first = texts.iter().map(|(p, _)| size(p)).sum::<usize>() - 1;
     let out = run(&m, &c, ask("nothing matches", Goal::Prompt), &s)
         .await
         .unwrap();
@@ -861,16 +868,8 @@ async fn piles_hold_neighbours_and_the_budget_ends_with_the_least_wanted() {
         "{piles:?}"
     );
     assert!(piles.contains(&vec!["z/big.rs".to_string()]), "{piles:?}");
-    let last = piles.last().unwrap();
-    assert!(
-        last.iter().all(|p| p.starts_with("c/")) && last.len() == 1,
-        "{piles:?}"
-    );
-    // The one maybe without room is not called important.
-    assert_eq!(
-        (out.coverage.files_read, out.coverage.not_read.len()),
-        (5, 0)
-    );
+    assert_eq!(out.coverage.files_read, 6);
+    assert!(out.coverage.not_read.is_empty());
 }
 
 #[test]

@@ -225,7 +225,7 @@ pub(super) fn parse_read(text: &str) -> Option<(Vec<Claim>, Vec<Lead>)> {
                 })? as usize,
                 lines: line_range(f.get("l")),
                 quote: s("q")?,
-                text: s("t")?.chars().take(600).collect(),
+                text: s("t")?,
                 needs: f
                     .get("n")
                     .and_then(Value::as_array)
@@ -278,6 +278,9 @@ fn list<T: serde::de::DeserializeOwned>(text: &str, tag: &str) -> Vec<T> {
 /// The lead's reply. `None` = nothing usable (empty, or it asked again when it no longer may).
 pub(super) fn parse_decision(text: &str, answer: bool, may_ask: bool) -> Option<Decision> {
     let result_tag = if answer { "answer" } else { "prompt" };
+    if text.contains(&format!("<{result_tag}>")) && !text.contains(&format!("</{result_tag}>")) {
+        return None;
+    }
     let result = tagged(text, result_tag).filter(|t| !t.is_empty());
     if result.is_none()
         && let Some(m) = tagged(text, "more")
@@ -542,11 +545,8 @@ mod tests {
         };
         assert_eq!((text.as_str(), questions.len()), ("It is so [1].", 0));
         assert_eq!(parse_decision("  ", true, true), None);
-        // Cut off in the middle: what is there is kept.
-        assert!(matches!(
-            parse_decision("<prompt>\nhalf", false, true),
-            Some(Decision::Done { text, .. }) if text == "half"
-        ));
+        // A cut-off result must be retried, never passed off as finished.
+        assert_eq!(parse_decision("<prompt>\nhalf", false, true), None);
     }
 
     #[test]

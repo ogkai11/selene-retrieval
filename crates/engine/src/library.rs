@@ -25,13 +25,11 @@ use crate::EngineHandle;
 use crate::files::{join_rel, normalize_newlines};
 use crate::handle::SearchArgs;
 
-/// A longer file is several lines on the map. About 500 lines of code: small enough that its
-/// names fit the line, large enough to make sense on its own.
-const PART_CHARS: usize = 20_000;
+/// A hit and a grade both select complete, independently numbered passages.
+/// Keep them small enough that several related definitions fit in a single read.
+const PART_CHARS: usize = 3_200;
 /// Longest outline kept per part; a crowded map shows less of it.
 const OUTLINE_CHARS: usize = 420;
-/// Longest line a model is shown (minified code, base64).
-const LINE_CHARS: usize = 1_200;
 /// Files read by one blocking task, and tasks at the same time.
 const BATCH: usize = 256;
 const TASKS: usize = 4;
@@ -210,7 +208,11 @@ impl Library for ScopeLibrary {
                 .iter()
                 .copied()
                 .collect();
-            let ids = files.into_iter().filter(|f| mine.contains(f)).collect();
+            let mut seen = HashSet::new();
+            let ids = files
+                .into_iter()
+                .filter(|f| mine.contains(f) && seen.insert(*f))
+                .collect();
             Ok(self
                 .over_texts(ids, |id, p| (id, rebuild(&p)))
                 .await?
@@ -238,18 +240,29 @@ impl Library for ScopeLibrary {
                 .index
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(out
-                .hits
-                .into_iter()
-                .filter_map(|h| {
-                    Some(Found {
-                        file: *index.get(&(h.folder_id, h.rel_path))?,
-                        line_start: h.line_start,
-                        line_end: h.line_end,
-                        text: h.snippet,
-                    })
-                })
-                .collect())
+            let mut found = Vec::new();
+            for h in out.hits {
+                let mut add = |folder, path, line_start, line_end| {
+                    if let Some(&file) = index.get(&(folder, path)) {
+                        found.push(Found {
+                            file,
+                            line_start,
+                            line_end,
+                            text: h.snippet.clone(),
+                        });
+                    }
+                };
+                add(h.folder_id, h.rel_path, h.line_start, h.line_end);
+                for copy in h.also_at {
+                    add(
+                        copy.folder_id,
+                        copy.rel_path,
+                        copy.line_start,
+                        copy.line_end,
+                    );
+                }
+            }
+            Ok(found)
         })
     }
 
@@ -312,11 +325,6 @@ fn rebuild(pieces: &[TextPiece]) -> FileText {
             }
         }
         covered = covered.max(p.byte_end);
-    }
-    for (_, l) in &mut lines {
-        if l.len() > LINE_CHARS && l.chars().count() > LINE_CHARS {
-            *l = l.chars().take(LINE_CHARS).collect::<String>() + "…";
-        }
     }
     FileText { lines }
 }
@@ -512,9 +520,9 @@ mod tests {
             t.lines,
             [(1, "ab cd efg".to_string()), (2, "next".to_string())]
         );
-        let long = "é".repeat(LINE_CHARS + 50);
+        let long = "é".repeat(4_000);
         let t = rebuild(&[piece(0, 1, &long)]);
-        assert_eq!(t.lines[0].1.chars().count(), LINE_CHARS + 1);
+        assert_eq!(t.lines[0].1, long);
         // An overlap that ends inside a character never panics.
         let t = rebuild(&[
             TextPiece {

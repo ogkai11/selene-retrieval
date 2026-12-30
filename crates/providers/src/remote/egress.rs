@@ -149,15 +149,16 @@ impl Egress {
             ctx: ctx.clone(),
         });
         let fut = make();
+        // Survey readers and map graders have no wall-clock cutoff. Keep cancellation,
+        // consent, pacing and the HTTP transport's connect and idle protections.
         let res = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Error::new(ErrorCode::Cancelled)),
-            r = tokio::time::timeout(timeout, fut) => match r {
-                Ok(r) => r,
-                Err(_) => Err(Error::new(ErrorCode::Timeout)
+            r = fut => r,
+            () = tokio::time::sleep(timeout), if purpose != Purpose::Survey =>
+                Err(Error::new(ErrorCode::Timeout)
                     .with_provider(self.provider_name.clone())
                     .with_detail(format!("no answer from {host} within {} s", timeout.as_secs()))),
-            },
         };
         if let Err(e) = &res
             && e.code == ErrorCode::RateLimited

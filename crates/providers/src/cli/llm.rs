@@ -28,8 +28,7 @@ use crate::registry::ProviderSpec;
 use crate::remote::{Egress, Limiter, RemoteSettings};
 
 /// The shortest time limit for one CLI run: the CLI starts, signs in and only then calls the
-/// model, and Codex prints its answer only when it is complete. The service's own overall limit
-/// for `answer` / `enhance_prompt` (150 s) and the app's (180 s) still apply above this.
+/// model, and Codex prints its answer only when it is complete. Survey reads wait for completion.
 pub const MIN_RUN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A model id safe to pass on the command line (also through `cmd.exe` for npm shims).

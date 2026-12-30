@@ -99,7 +99,13 @@ impl RemoteLlm {
         let model = self.model_for(req)?;
         let (target, site) = self.h.target(&model)?;
         let g = to_genai(req);
-        let opts = options(req, self.h.is_openai_compat());
+        let mut opts = options(req, self.h.is_openai_compat());
+        if self.h.id() == "anthropic"
+            && req.purpose == Purpose::Survey
+            && req.effort == Some(crate::llm::Effort::Low)
+        {
+            opts = opts.with_reasoning_effort(ReasoningEffort::Low);
+        }
         let genai = &self.h.inner.genai;
         // The setting bounds a silent provider; a long reply needs time to be written on top.
         let limit = self.h.inner.egress.attempt_timeout()

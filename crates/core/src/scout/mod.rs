@@ -3,16 +3,16 @@
 //!
 //! A search returns the best few passages and says nothing about the rest, so whatever it missed
 //! stays invisible to the model and to the user. The survey turns that round: a model looks at
-//! **every** file of the scope on a map, readers go through the files that matter in full, and
+//! **every** file of the scope on a map, readers finish each selected passage, and
 //! what was not found is said.
 //!
 //! ```text
 //! map        every indexed file, long ones in parts: path, lines, what is defined there
 //!            (`outline`, no model)
 //! plan  ┐    lead model: what has to be known (needs), where it may be called something else
-//! sweep ┘    reader model, in parallel: grades every line of the map  must / likely / maybe
+//! sweep ┘    map grader  , in parallel: grades every line of the map  must / likely / maybe
 //! gather     the plan's searches and literal terms run over the whole index (no model);
-//!            their files join the swept ones: neither route can veto the other
+//!            their passages join the swept ones: neither route can veto the other
 //! read       reader model, in parallel, small piles, most wanted first: facts, each with words
 //!            copied from the file. The engine finds those words in the file and drops the fact
 //!            when they aren't there. What a reader sees mentioned and defined elsewhere (a lead)
@@ -38,7 +38,7 @@ pub mod outline;
 mod places;
 mod protocol;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -186,9 +186,9 @@ pub struct Coverage {
     /// Files a model saw on the map.
     pub files_considered: usize,
     pub files_read: usize,
-    /// Of those, read only in part (very long files).
+    /// Of those, files with some parts outside the completed reads.
     pub files_read_in_part: usize,
-    /// Judged relevant and not read (no room left, or a reader failed).
+    /// Selected parts a reader could not finish, and parts the grader could not assess.
     pub not_read: Vec<String>,
     pub searches: usize,
     pub rounds: u32,
@@ -257,7 +257,7 @@ pub struct Survey {
 pub enum Phase {
     /// "Looking at every file ({files})…"
     Looking { files: usize },
-    /// "Reading {files} files…"
+    /// Unique files with passages successfully read, cumulative across rounds.
     Reading { files: usize },
     /// "Checking what's missing…"
     Checking,
@@ -274,20 +274,10 @@ pub struct Limits {
     pub sweep_part: usize,
     /// All outlines together; more files means shorter lines.
     pub outlines: usize,
-    /// Lines on the map; files past it are reported as not considered.
-    pub map: usize,
     /// One reader's pile. Half the size finds a tenth more places (docs/09 §3).
     pub read_part: usize,
-    /// Everything the readers get before the lead decides, and in each later round. The second
-    /// look at the essential parts gets `read_again` too.
-    pub read_first: usize,
-    pub read_again: usize,
     /// A scope this small is read in full; no sweep.
     pub read_all: usize,
-    /// Facts shown to the lead.
-    pub facts: usize,
-    /// Passages shown to the lead without the survey consent.
-    pub passages: usize,
     pub context: usize,
 }
 
@@ -295,14 +285,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             sweep_part: 30_000,
-            outlines: 600_000,
-            map: 16_000,
+            outlines: 420_000,
             read_part: 24_000,
-            read_first: 2_400_000,
-            read_again: 480_000,
-            read_all: 380_000,
-            facts: 150_000,
-            passages: 60_000,
+            read_all: 24_000,
             context: 30_000,
         }
     }
@@ -325,8 +310,6 @@ pub struct ScoutConfig {
     pub parallel: usize,
     /// Times the lead may send the readers back.
     pub max_rounds: u32,
-    /// Whole survey; the readers get the first part of it, the lead always the rest.
-    pub deadline: Duration,
     pub limits: Limits,
     pub egress: EgressCtx,
 }
@@ -341,7 +324,6 @@ impl Default for ScoutConfig {
             wide: true,
             parallel: 8,
             max_rounds: 2,
-            deadline: Duration::from_secs(170),
             limits: Limits::default(),
             egress: EgressCtx::default(),
         }
@@ -352,13 +334,6 @@ const PLAN_TOKENS: u32 = 1_500;
 const SWEEP_TOKENS: u32 = 2_500;
 const READ_TOKENS: u32 = 5_000;
 const RESULT_TOKENS: u32 = 7_000;
-/// One sweep or read; a straggler is dropped and its files are reported as not read.
-const READER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Readers stop at this share of the deadline: slow models cost coverage (which is reported), never
-/// the result, because the lead always keeps the rest of the time to write.
-const READERS_SHARE: f64 = 0.6;
-/// The sweep stops even earlier, so there is time to read what it found.
-const SWEEP_SHARE: f64 = 0.3;
 /// Hits taken per search, and lines per literal term.
 const SEARCH_HITS: usize = 20;
 const EXACT_LINES: usize = 60;
@@ -396,29 +371,11 @@ struct Ask<'s> {
     user: String,
     max_tokens: u32,
     effort: Effort,
-    limit: Duration,
 }
 
 impl Desk<'_> {
-    fn left(&self) -> Duration {
-        self.cfg.deadline.saturating_sub(self.started.elapsed())
-    }
-
-    /// Time left until this share of the deadline has passed.
-    fn left_of(&self, share: f64) -> Duration {
-        self.cfg
-            .deadline
-            .mul_f64(share)
-            .saturating_sub(self.started.elapsed())
-    }
-
-    /// Enough reading time left for one more pile, or one more round.
-    fn may_read_more(&self) -> bool {
-        self.left_of(READERS_SHARE) > self.cfg.deadline / 10
-    }
-
     async fn ask(&self, a: Ask<'_>) -> Result<String> {
-        let (who, purpose, system, user, limit) = (a.who, a.purpose, a.system, &a.user, a.limit);
+        let (who, purpose, system, user) = (a.who, a.purpose, a.system, &a.user);
         loop {
             if self.cancel.is_cancelled() {
                 return Err(Error::new(ErrorCode::Cancelled));
@@ -451,17 +408,7 @@ impl Desk<'_> {
                 egress: self.cfg.egress.clone(),
             };
             let sent = system.len() + user.len();
-            if limit.is_zero() {
-                return Err(
-                    Error::new(ErrorCode::Timeout).with_detail("no time left for this step")
-                );
-            }
-            let r = tokio::time::timeout(limit, self.llm.chat(&req, self.cancel))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::new(ErrorCode::Timeout).with_detail("a model took too long"))
-                });
-            match r {
+            match self.llm.chat(&req, self.cancel).await {
                 Ok(resp) => {
                     let input = resp
                         .input_tokens
@@ -525,6 +472,8 @@ struct Spot {
 struct Claimed {
     /// 0 must, 1 likely, 2 maybe; `None`: the sweep left it out.
     grade: Option<u8>,
+    /// Best position in any single ranked search.
+    rank: Option<usize>,
     /// Independent searches and terms that found it.
     routes: u32,
     /// What a reader or the lead hopes to find there.
@@ -569,9 +518,27 @@ pub async fn survey(
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Error::new(ErrorCode::Cancelled)),
-        r = tokio::time::timeout(cfg.deadline, work) => r.unwrap_or_else(|_| {
-            Err(Error::new(ErrorCode::Timeout).with_detail("the survey took too long"))
-        }),
+        r = work => r,
+    }
+}
+
+type Graded = (Vec<usize>, Option<[Vec<usize>; 3]>);
+type Grader<'a> = BoxFuture<'a, Result<Graded>>;
+
+#[derive(Default)]
+struct Sweep<'a> {
+    waiting: VecDeque<Grader<'a>>,
+    running: FuturesUnordered<Grader<'a>>,
+}
+
+impl Sweep<'_> {
+    fn fill(&mut self, slots: usize) {
+        while self.running.len() < slots {
+            let Some(job) = self.waiting.pop_front() else {
+                break;
+            };
+            self.running.push(job);
+        }
     }
 }
 
@@ -595,7 +562,7 @@ struct Work<'a> {
     leads: Vec<Lead>,
     /// `(file, first line)` of every part read.
     read: HashSet<(FileId, u32)>,
-    /// Wanted (must or likely) and not read, by map index.
+    /// A selected or ungraded part without a successful read, by map index.
     not_read: BTreeSet<usize>,
     passages: Vec<Found>,
     coverage: Coverage,
@@ -624,7 +591,7 @@ impl<'a> Work<'a> {
             context: context_text(req.context, desk.cfg.limits.context),
             coverage: Coverage {
                 files_in_scope: cards.len(),
-                index_notes: lib.notes().await.unwrap_or_default(),
+                index_notes: lib.notes().await?,
                 ..Coverage::default()
             },
             cards,
@@ -661,6 +628,9 @@ impl<'a> Work<'a> {
             .cloned()
             .collect();
         self.read = m.read.clone();
+        for name in &m.coverage.not_read {
+            self.not_read.extend(self.find_parts(name));
+        }
         if !self.desk.cfg.wide {
             self.passages = self
                 .facts
@@ -680,7 +650,6 @@ impl<'a> Work<'a> {
         self.coverage = Coverage {
             files_in_scope: scope,
             index_notes: notes,
-            not_read: Vec::new(),
             rounds: 0,
             ..m.coverage.clone()
         };
@@ -731,36 +700,53 @@ impl<'a> Work<'a> {
         progress(Phase::Looking {
             files: self.cards.len(),
         });
-        let first = self
-            .lib
-            .search(self.req.text, SEARCH_HITS)
-            .await
-            .unwrap_or_default();
-        let plan = self.make_plan(&first);
-        let (plan, (grades, considered)) = if self.desk.cfg.wide && !read_all {
-            let (p, g) = tokio::join!(plan, self.sweep());
-            (p?, g?)
+        // Start grading alongside planning and local retrieval. Keep a slot for the plan.
+        let mut sweep = if self.desk.cfg.wide && !read_all {
+            self.sweep()
         } else {
-            (plan.await?, (BTreeMap::new(), 0))
+            Sweep::default()
         };
-        self.plan = plan;
-        self.coverage.files_considered = considered;
-        for (i, grade) in grades {
-            self.claimed.entry(i).or_default().grade = Some(grade);
+        let mut graded = Vec::new();
+        {
+            let parallel = self.desk.cfg.parallel.max(1);
+            let prepare = self.prepare();
+            tokio::pin!(prepare);
+            loop {
+                sweep.fill(parallel - 1);
+                tokio::select! {
+                    result = &mut prepare => { result?; break; }
+                    Some(g) = sweep.running.next(), if !sweep.running.is_empty() => graded.push(g?),
+                }
+            }
         }
-        if self.desk.cfg.wide && read_all {
-            for i in 0..self.map.len() {
-                self.claimed.entry(i).or_default().grade = Some(0);
+        for g in graded {
+            self.apply_grades(g);
+        }
+        if self.desk.cfg.wide {
+            if read_all {
+                for i in 0..self.map.len() {
+                    self.claimed.entry(i).or_default().grade = Some(0);
+                }
             }
             self.coverage.files_considered = self.cards.len();
-        }
-        self.note_found(&first);
-        let (searches, exact) = (self.plan.searches.clone(), self.plan.exact.clone());
-        self.gather(&searches, &exact).await?;
-        if self.desk.cfg.wide {
-            self.read(limits.read_first, "", true, progress).await?;
+            self.read(sweep, "", true, progress).await?;
         }
         Ok(())
+    }
+
+    async fn prepare(&mut self) -> Result<()> {
+        let first = self.lib.search(self.req.text, SEARCH_HITS).await?;
+        self.coverage.searches += 1;
+        self.plan = self.make_plan(&first).await?;
+        self.note_found(&first);
+        let mut searches = self.plan.searches.clone();
+        for need in &self.plan.needs {
+            if need != self.req.text && !searches.contains(need) {
+                searches.push(need.clone());
+            }
+        }
+        let exact = self.plan.exact.clone();
+        self.gather(&searches, &exact).await
     }
 
     async fn make_plan(&self, first: &[Found]) -> Result<Plan> {
@@ -791,7 +777,6 @@ impl<'a> Work<'a> {
                     user: user.clone(),
                     max_tokens: PLAN_TOKENS,
                     effort: Effort::Low,
-                    limit: self.desk.left(),
                 })
                 .await?;
             if let Some(p) = protocol::parse_plan(&text) {
@@ -848,44 +833,45 @@ impl<'a> Work<'a> {
         out
     }
 
-    /// Every file on the map gets a grade or none. A part that fails twice is reported: its files
-    /// were not considered.
-    async fn sweep(&self) -> Result<(BTreeMap<usize, u8>, usize)> {
+    /// Keep a path on the first line of each file and each batch. Continuations need
+    /// only their own number and outline. Never drop the tail of a large map.
+    fn sweep(&self) -> Sweep<'a> {
         let limits = self.desk.cfg.limits;
-        let shown = self.map.len().min(limits.map);
-        let per_line = (limits.outlines / shown.max(1)).clamp(60, 420);
+        let per_line = (limits.outlines / self.map.len().max(1)).clamp(28, 420);
         let mut parts: Vec<(String, Vec<usize>)> = Vec::new();
-        for i in 0..shown {
+        let mut previous = None;
+        for (i, spot) in self.map.iter().enumerate() {
             let p = self.part(i);
-            let line = format!(
-                "{} | {} | {} | {}\n",
-                i + 1,
-                self.name(self.map[i].card),
-                format_args!("{}-{}", p.first_line, p.last_line),
-                p.outline.chars().take(per_line).collect::<String>()
-            );
+            let outline: String = p.outline.chars().take(per_line).collect();
+            let line = |path: &str| format!("{} {path} {outline}\n", i + 1);
+            let name = self.name(spot.card);
+            let next = line(if previous == Some(spot.card) {
+                "="
+            } else {
+                &name
+            });
             match parts.last_mut() {
-                Some((text, ids)) if text.len() + line.len() <= limits.sweep_part => {
-                    text.push_str(&line);
+                Some((text, ids)) if text.len() + next.len() <= limits.sweep_part => {
+                    text.push_str(&next);
                     ids.push(i);
                 }
-                _ => parts.push((line, vec![i])),
+                _ => parts.push((line(&name), vec![i])),
             }
+            previous = Some(spot.card);
         }
         let n = parts.len();
         let head = format!("{}{}", block("request", self.req.text), self.context);
-        // Collected first: a lazy `map` over borrowed parts can't be proven `Send` across the await.
-        let runs = parts.iter().enumerate().map(|(k, (text, ids))| {
+        let desk = self.desk;
+        let mut sweep = Sweep::default();
+        for (k, (text, ids)) in parts.into_iter().enumerate() {
             let user = format!(
                 "{head}<files part=\"{} of {n}\">\n{}</files>\n\nReply with one JSON object.",
                 k + 1,
-                fence(text)
+                fence(&text)
             );
-            async move {
-                let mut last = None;
+            sweep.waiting.push_back(Box::pin(async move {
                 for _ in 0..2 {
-                    match self
-                        .desk
+                    match desk
                         .ask(Ask {
                             who: Who::Sweeper,
                             purpose: Purpose::Survey,
@@ -893,7 +879,6 @@ impl<'a> Work<'a> {
                             user: user.clone(),
                             max_tokens: SWEEP_TOKENS,
                             effort: Effort::Low,
-                            limit: self.desk.left_of(SWEEP_SHARE).min(READER_TIMEOUT),
                         })
                         .await
                     {
@@ -903,52 +888,46 @@ impl<'a> Work<'a> {
                             }
                         }
                         Err(e) if is_final(&e) => return Err(e),
-                        Err(e) => last = Some(e),
+                        Err(_) => {}
                     }
-                }
-                if let Some(e) = last {
-                    tracing::warn!(target: "sr_core::scout", code = %e.code, files = ids.len(), "a part of the map was not looked at");
                 }
                 Ok((ids, None))
-            }
-        });
-        let runs: Vec<_> = runs.collect();
-        type Graded<'a> = (&'a Vec<usize>, Option<[Vec<usize>; 3]>);
-        let done: Vec<Result<Graded<'_>>> = stream::iter(runs)
-            .buffer_unordered(self.desk.cfg.parallel.max(1))
-            .collect()
-            .await;
-        let mut out: BTreeMap<usize, u8> = BTreeMap::new();
-        let mut considered: HashSet<usize> = HashSet::new();
-        for r in done {
-            let (ids, grades) = r?;
-            let Some(grades) = grades else { continue };
-            considered.extend(ids.iter().map(|i| self.map[*i].card));
-            for (grade, numbers) in (0u8..).zip(grades) {
-                for n in numbers {
-                    // Only numbers it was shown: a model can't grade what it didn't see.
-                    if n >= 1 && ids.contains(&(n - 1)) {
-                        let g = out.entry(n - 1).or_insert(grade);
-                        *g = (*g).min(grade);
-                    }
+            }));
+        }
+        sweep
+    }
+
+    fn apply_grades(&mut self, (ids, grades): Graded) {
+        let Some(grades) = grades else {
+            self.not_read.extend(ids);
+            return;
+        };
+        for (grade, numbers) in (0u8..).zip(grades) {
+            for n in numbers {
+                if n >= 1 && ids.contains(&(n - 1)) {
+                    let c = self.claimed.entry(n - 1).or_default();
+                    c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
                 }
             }
         }
-        Ok((out, considered.len()))
     }
 
     // ------------------------------------------------------------------------------------ gather
 
     fn note_found(&mut self, found: &[Found]) {
         let mut hit: HashSet<usize> = HashSet::new();
-        for f in found {
+        for (rank, f) in found.iter().enumerate() {
             let Some(&card) = self.by_file.get(&f.file) else {
                 continue;
             };
-            hit.extend(self.parts_at(card, Some((f.line_start, f.line_end))));
+            for i in self.parts_at(card, Some((f.line_start, f.line_end))) {
+                let c = self.claimed.entry(i).or_default();
+                c.rank = Some(c.rank.map_or(rank, |r| r.min(rank)));
+                hit.insert(i);
+            }
             if !self.desk.cfg.wide
                 && !self.passages.iter().any(|p| {
-                    p.file == f.file && p.line_start <= f.line_end && f.line_start <= p.line_end
+                    p.file == f.file && p.line_start == f.line_start && p.line_end == f.line_end
                 })
             {
                 self.passages.push(f.clone());
@@ -968,7 +947,7 @@ impl<'a> Work<'a> {
             .collect();
         let results: Vec<Result<Vec<Found>>> = stream::iter(runs).buffered(4).collect().await;
         let mut ok = 0;
-        for r in results {
+        for (query, r) in searches.iter().zip(results) {
             match r {
                 Ok(found) => {
                     ok += 1;
@@ -977,6 +956,9 @@ impl<'a> Work<'a> {
                 Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
                 Err(e) => {
                     tracing::warn!(target: "sr_core::scout", code = %e.code, "a search failed");
+                    self.coverage
+                        .index_notes
+                        .push(format!("Search failed for “{query}”."));
                 }
             }
         }
@@ -995,61 +977,42 @@ impl<'a> Work<'a> {
 
     // -------------------------------------------------------------------------------------- read
 
-    /// Reads the claimed parts, most wanted first, within `budget` characters. Readers don't wait
-    /// for each other: when one reports, the next pile starts, and what it saw mentioned and
-    /// defined elsewhere is looked up meanwhile. No search for the request's own words can know
-    /// those places. `twice`: when every part has a reader, a second one goes over the essential
-    /// parts for what the first overlooked (one in ten places, docs/09 §3).
+    /// Start on independent search hits while the rest of the map is still being
+    /// graded. First and second looks share one concurrency bound with the graders.
     async fn read(
         &mut self,
-        budget: usize,
+        mut sweep: Sweep<'a>,
         look_for: &str,
         twice: bool,
         progress: &(dyn Fn(Phase) + Send + Sync),
     ) -> Result<()> {
         let (desk, lib) = (self.desk, self.lib);
         let head = self.reader_head();
-        // The second look has its own share, or a large folder would never get one.
-        let (mut room, mut room_again) = (budget, desk.cfg.limits.read_again);
-        let mut said = self.files_within(budget);
-        if said > 0 {
-            progress(Phase::Reading { files: said });
-        }
+        let parallel = desk.cfg.parallel.max(1);
         let mut taken: HashSet<usize> = HashSet::new();
         // Parts with essential facts, and how many: where a second look pays most.
         let mut essential: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut files: HashSet<usize> = HashSet::new();
+        let mut files: HashSet<FileId> = self.read.iter().map(|k| k.0).collect();
         let mut first_error = None;
         let mut readers = 0;
         let mut running: FuturesUnordered<BoxFuture<'a, Step>> = FuturesUnordered::new();
         loop {
-            while readers < desk.cfg.parallel.max(1) && desk.may_read_more() {
-                let mut pile = self.next_pile(self.open_parts(&taken), room);
+            sweep.fill((parallel - readers).min(parallel / 2));
+            while readers + sweep.running.len() < parallel {
+                let mut pile = self.next_pile(self.open_parts(&taken));
                 let second = pile.is_empty();
                 if second {
                     let mut open: Vec<usize> = essential.keys().copied().collect();
                     open.sort_by_key(|i| {
                         (self.claimed[i].tier(), std::cmp::Reverse(essential[i]), *i)
                     });
-                    pile = self.next_pile(open, room_again);
+                    pile = self.next_pile(open);
                     essential.retain(|i, _| !pile.contains(i));
                 }
                 if pile.is_empty() {
                     break;
                 }
-                let chars = pile.iter().map(|i| self.part(*i).chars).sum::<usize>();
-                if second {
-                    room_again -= chars;
-                } else {
-                    room -= chars;
-                }
                 taken.extend(&pile);
-                files.extend(pile.iter().map(|i| self.map[*i].card));
-                // Leads can bring in many more files than the start knew of.
-                if files.len() * 4 > said * 5 {
-                    said = files.len();
-                    progress(Phase::Reading { files: said });
-                }
                 let mut head = self.pile_head(&head, look_for, &pile);
                 if second {
                     head.push_str(&block("already_reported", &self.reported_in(&pile)));
@@ -1073,17 +1036,29 @@ impl<'a> Work<'a> {
                     })
                 }));
             }
-            match running.next().await {
-                Some(Step::Report(Report {
+            sweep.fill(parallel - readers);
+            let step = tokio::select! {
+                Some(g) = sweep.running.next(), if !sweep.running.is_empty() => {
+                    self.apply_grades(g?);
+                    continue;
+                }
+                Some(step) = running.next(), if !running.is_empty() => step,
+                else => break,
+            };
+            match step {
+                Step::Report(Report {
                     pile,
                     second,
                     texts,
                     found: Ok((claims, leads)),
-                })) => {
+                }) => {
                     readers -= 1;
-                    for i in &pile {
-                        self.read.insert(self.read_key(*i));
+                    for &i in &pile {
+                        let key = self.read_key(i);
+                        self.read.insert(key);
+                        files.insert(key.0);
                     }
+                    progress(Phase::Reading { files: files.len() });
                     for c in claims {
                         if let Some(i) = self.check(c, &pile, &texts)
                             && twice
@@ -1098,34 +1073,41 @@ impl<'a> Work<'a> {
                             let mut found = Vec::with_capacity(fresh.len());
                             for l in fresh {
                                 let hits = lib.search(&l.look_for, LEAD_HITS).await;
-                                found.push((l, hits.unwrap_or_default()));
+                                found.push((l, hits));
                             }
                             Step::Found(found)
                         }));
                     }
                 }
-                Some(Step::Report(Report {
+                Step::Report(Report {
                     pile,
                     second,
                     found: Err(e),
                     ..
-                })) => {
+                }) => {
                     readers -= 1;
                     if is_final(&e) {
                         return Err(e);
                     }
                     tracing::warn!(target: "sr_core::scout", code = %e.code, parts = pile.len(), second, "a reader failed");
                     if !second {
-                        self.not_read.extend(pile);
                         first_error.get_or_insert(e);
                     }
                 }
-                Some(Step::Found(found)) => {
+                Step::Found(found) => {
                     for (lead, hits) in found {
-                        self.follow(&lead, &hits);
+                        match hits {
+                            Ok(hits) => self.follow(&lead, &hits),
+                            Err(e) if is_final(&e) => return Err(e),
+                            Err(_) => {
+                                self.coverage
+                                    .index_notes
+                                    .push(format!("Lead search failed for “{}”.", lead.look_for));
+                                self.follow(&lead, &[]);
+                            }
+                        }
                     }
                 }
-                None => break,
             }
         }
         if self.read.is_empty()
@@ -1134,8 +1116,11 @@ impl<'a> Work<'a> {
             // Nobody could read anything so far: that is an error, not a result.
             return Err(e);
         }
-        let wanted = self.claimed.iter().filter(|(_, c)| c.tier() < 2);
-        self.not_read.extend(wanted.map(|(i, _)| *i));
+        if twice {
+            let failed: HashSet<_> = self.not_read.iter().map(|i| self.map[*i].card).collect();
+            self.coverage.files_considered -= failed.len();
+        }
+        self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
         not_read.retain(|i| !self.read.contains(&self.read_key(*i)));
         self.not_read = not_read;
@@ -1156,15 +1141,20 @@ impl<'a> Work<'a> {
             .collect();
         open.sort_by_key(|i| {
             let c = &self.claimed[i];
-            (c.tier(), std::cmp::Reverse(c.routes), *i)
+            (
+                c.tier(),
+                std::cmp::Reverse(c.routes),
+                c.rank.unwrap_or(usize::MAX),
+                *i,
+            )
         });
         open
     }
 
     /// The first of `open` with others as much wanted, closest in the tree first: neighbours
-    /// explain each other. Never filled up with less wanted ones, the room may run out.
-    fn next_pile(&self, mut open: Vec<usize>, room: usize) -> Vec<usize> {
-        let max = self.desk.cfg.limits.read_part.min(room);
+    /// explain each other. A pile bounds one request, never the total reading.
+    fn next_pile(&self, mut open: Vec<usize>) -> Vec<usize> {
+        let max = self.desk.cfg.limits.read_part;
         let Some(&first) = open.first() else {
             return Vec::new();
         };
@@ -1175,7 +1165,7 @@ impl<'a> Work<'a> {
         for i in open {
             let chars = self.part(i).chars;
             // A part larger than a pile goes alone.
-            if used + chars <= max || (pile.is_empty() && chars <= room) {
+            if used + chars <= max || pile.is_empty() {
                 used += chars;
                 pile.push(i);
             }
@@ -1184,27 +1174,19 @@ impl<'a> Work<'a> {
         pile
     }
 
-    /// How many files the claimed parts within `budget` belong to.
-    fn files_within(&self, budget: usize) -> usize {
-        let mut used = 0;
-        let mut files = HashSet::new();
-        for i in self.open_parts(&HashSet::new()) {
-            used += self.part(i).chars;
-            if used > budget {
-                break;
-            }
-            files.insert(self.map[i].card);
-        }
-        files.len()
-    }
-
     /// Keeps the leads nobody reported before, up to [`LEADS`].
     fn new_leads(&mut self, leads: Vec<Lead>) -> Vec<Lead> {
         let mut fresh = Vec::new();
         for l in leads {
-            if self.leads.len() < LEADS && !self.leads.iter().any(|x| x.look_for == l.look_for) {
+            if !self.leads.iter().any(|x| x.look_for == l.look_for) {
                 self.leads.push(l.clone());
-                fresh.push(l);
+                if self.leads.len() <= LEADS {
+                    fresh.push(l);
+                } else {
+                    self.coverage
+                        .index_notes
+                        .push(format!("Lead not searched: {}", l.look_for));
+                }
             }
         }
         fresh
@@ -1369,11 +1351,7 @@ impl<'a> Work<'a> {
         let mut unreadable = 0;
         loop {
             progress(Phase::Checking);
-            let left = if self.desk.may_read_more() {
-                max.saturating_sub(self.coverage.rounds)
-            } else {
-                0
-            };
+            let left = max.saturating_sub(self.coverage.rounds);
             let text = self
                 .desk
                 .ask(Ask {
@@ -1383,7 +1361,6 @@ impl<'a> Work<'a> {
                     user: self.evidence(),
                     max_tokens: RESULT_TOKENS,
                     effort: Effort::Medium,
-                    limit: self.desk.left(),
                 })
                 .await?;
             match protocol::parse_decision(&text, answer, left > 0) {
@@ -1425,8 +1402,8 @@ impl<'a> Work<'a> {
         }
         self.gather(&more.searches, &more.exact).await?;
         if self.desk.cfg.wide {
-            let budget = self.desk.cfg.limits.read_again;
-            self.read(budget, &more.look_for, false, progress).await?;
+            self.read(Sweep::default(), &more.look_for, false, progress)
+                .await?;
         }
         Ok(())
     }
@@ -1460,7 +1437,6 @@ impl<'a> Work<'a> {
 
     /// Everything the lead decides from.
     fn evidence(&self) -> String {
-        let limits = self.desk.cfg.limits;
         let mut u = block("request", self.req.text);
         u.push_str(&self.context);
         u.push_str(&block("intent", &self.plan.intent));
@@ -1484,15 +1460,14 @@ impl<'a> Work<'a> {
             .collect();
         u.push_str(&block("needs", &numbered(&needs)));
         if self.desk.cfg.wide {
-            u.push_str(&block("facts", &self.facts_text(limits.facts)));
+            u.push_str(&block("facts", &self.facts_text()));
         }
         if !self.passages.is_empty() {
-            u.push_str(&block("matches", &self.passages_text(limits.passages)));
+            u.push_str(&block("matches", &self.passages_text()));
         }
         let leads: Vec<String> = self
             .leads
             .iter()
-            .take(60)
             .map(|l| format!("- {}: {}", l.look_for, l.why))
             .collect();
         u.push_str(&block("leads", &leads.join("\n")));
@@ -1519,22 +1494,11 @@ impl<'a> Work<'a> {
         u
     }
 
-    /// Facts grouped by file; when there are too many, the essential ones stay.
-    fn facts_text(&self, max: usize) -> String {
-        let size = |f: &Fact| f.text.len() + 20 + if f.essential { f.quote.len() + 20 } else { 0 };
-        let mut keep: Vec<&Fact> = self.facts.iter().collect();
-        if keep.iter().map(|f| size(f)).sum::<usize>() > max {
-            keep.sort_by_key(|f| !f.essential);
-            let mut used = 0;
-            keep.retain(|f| {
-                used += size(f);
-                used <= max
-            });
-            keep.sort_by_key(|f| f.n);
-        }
+    /// Every checked fact, grouped by file.
+    fn facts_text(&self) -> String {
         let mut out = String::new();
         let mut file = None;
-        for f in keep {
+        for f in &self.facts {
             if file != Some(f.file) {
                 file = Some(f.file);
                 let name = self
@@ -1547,7 +1511,6 @@ impl<'a> Work<'a> {
             if f.essential {
                 // The exact words matter where the work can go wrong; elsewhere they only cost.
                 let quote: String = f.quote.split_whitespace().collect::<Vec<_>>().join(" ");
-                let quote: String = quote.chars().take(200).collect();
                 out.push_str(&format!(
                     " (essential) {} \u{201c}{quote}\u{201d}\n",
                     f.text
@@ -1559,7 +1522,7 @@ impl<'a> Work<'a> {
         out
     }
 
-    fn passages_text(&self, max: usize) -> String {
+    fn passages_text(&self) -> String {
         let mut out = String::new();
         for (k, p) in self.passages.iter().enumerate() {
             let Some(&i) = self.by_file.get(&p.file) else {
@@ -1573,9 +1536,6 @@ impl<'a> Work<'a> {
                 p.line_end,
                 p.text.trim()
             );
-            if out.len() + next.len() > max {
-                break;
-            }
             out.push_str(&next);
         }
         out
@@ -1594,12 +1554,7 @@ impl<'a> Work<'a> {
             c.files_considered, c.files_in_scope, c.files_read, c.files_read_in_part, c.searches
         );
         if !self.not_read.is_empty() {
-            let names: Vec<String> = self
-                .not_read
-                .iter()
-                .take(60)
-                .map(|i| self.part_name(*i))
-                .collect();
+            let names: Vec<String> = self.not_read.iter().map(|i| self.part_name(*i)).collect();
             s.push_str(&format!(
                 "\nNot read, although they may matter: {}",
                 names.join(", ")
@@ -1736,7 +1691,7 @@ struct Piece {
 /// What comes back while the readers are at work.
 enum Step {
     Report(Report),
-    Found(Vec<(Lead, Vec<Found>)>),
+    Found(Vec<(Lead, Result<Vec<Found>>)>),
 }
 
 /// One reader's report.
@@ -1757,14 +1712,17 @@ async fn read_pile(
 ) -> Result<(Vec<Claim>, Vec<Lead>)> {
     let mut user = head.to_string();
     for p in pieces {
-        let Some(t) = texts.get(&p.file) else {
-            continue;
-        };
+        let t = texts
+            .get(&p.file)
+            .ok_or_else(|| Error::new(ErrorCode::FileUnreadable))?;
         let mut body = String::new();
         for (n, line) in &t.lines {
             if (p.lines.0..=p.lines.1).contains(n) {
                 body.push_str(&format!("{n}|{line}\n"));
             }
+        }
+        if body.is_empty() {
+            return Err(Error::new(ErrorCode::FileUnreadable));
         }
         user.push_str(&format!(
             "<file n=\"{}\" path=\"{}\">\n{}</file>\n\n",
@@ -1784,7 +1742,6 @@ async fn read_pile(
                 user: user.clone(),
                 max_tokens: READ_TOKENS,
                 effort: Effort::Low,
-                limit: desk.left_of(READERS_SHARE).min(READER_TIMEOUT),
             })
             .await
         {

@@ -497,7 +497,7 @@ pub enum RequestPhase {
     Searching,
     /// Survey (Amendment 19): every file of the scope is looked at on the map (`files`).
     Looking,
-    /// Files are being read (`files` = how many, in a survey).
+    /// Files are being read (`files` = how many have returned passages so far).
     ReadingFiles,
     /// Survey: the lead checks what is missing, then writes.
     Checking,
@@ -538,8 +538,10 @@ impl RequestStep {
             (RequestPhase::Searching, _) => "Searching your files…".into(),
             (RequestPhase::Looking, Some(n)) if n > 1 => format!("Looking at all {n} files…"),
             (RequestPhase::Looking, _) => "Looking at your files…".into(),
-            (RequestPhase::ReadingFiles, Some(1)) => "Reading 1 file…".into(),
-            (RequestPhase::ReadingFiles, Some(n)) => format!("Reading {n} files…"),
+            (RequestPhase::ReadingFiles, Some(1)) => "Read passages from 1 file so far…".into(),
+            (RequestPhase::ReadingFiles, Some(n)) => {
+                format!("Read passages from {n} files so far…")
+            }
             (RequestPhase::ReadingFiles, None) => "Reading your files…".into(),
             (RequestPhase::Checking, _) if answer => {
                 "Checking what's missing and writing the answer…".into()
@@ -1093,7 +1095,7 @@ mod tests {
             (
                 step(RequestPhase::ReadingFiles, Some(24)),
                 RequestKind::Answer,
-                "Reading 24 files…",
+                "Read passages from 24 files so far…",
             ),
             (
                 step(RequestPhase::ReadingFiles, None),

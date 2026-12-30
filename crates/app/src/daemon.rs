@@ -1,7 +1,7 @@
 //! Link to the background service (`sr-daemon`) through `sr-client`. The app is a client only:
 //! it never hosts the engine (02 §2.1). Attaching launches the service when it isn't running.
 //!
-//! * Requests: one `AppClient` connection, re-attached once on `ServiceUnavailable`, each call
+//! * Requests: one `AppClient` connection, re-attached once on `ServiceUnavailable`, ordinary calls
 //!   bounded by [`REQUEST_TIMEOUT`].
 //! * Status: a resuming [`Subscription`] (snapshot, then pushed events). After a service restart
 //!   it re-attaches and starts again from the new run's snapshot (task 5). Nothing is polled; the
@@ -21,17 +21,12 @@ use crate::dto::{AppView, ServiceSignal};
 use crate::state::ViewState;
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// [Ask] / [Improve prompt] (`answer`, `enhance_prompt`): the service bounds them itself (170 s and
-/// 240 s, `sr_engine::answers`), so the app waits a little longer than that. If even this runs out, the
-/// app cancels the request (`requests.cancel`) so the provider isn't called and billed for an
-/// answer nobody will see (M4 tester: the 30 s default cut long answers off and left them running).
-pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(270);
-
-/// Time limit for one app-RPC call.
-pub fn timeout_for(method: &str) -> Duration {
+/// Surveys finish when the selected passages are read or the user cancels.
+/// The service still bounds quick answers and every ordinary app request.
+fn timeout_for(method: &str) -> Option<Duration> {
     match method {
-        method::ANSWER | method::ENHANCE_PROMPT => LLM_REQUEST_TIMEOUT,
-        _ => REQUEST_TIMEOUT,
+        method::ANSWER | method::ENHANCE_PROMPT => None,
+        _ => Some(REQUEST_TIMEOUT),
     }
 }
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -178,21 +173,18 @@ impl Rpc for DaemonLink {
         loop {
             attempt += 1;
             let c = self.client().await?;
-            match tokio::time::timeout(timeout_for(method), c.request(method, params.clone())).await
-            {
-                Err(_) => {
-                    // Dropping the call doesn't stop the service's work: cancel it by id.
-                    if let Some(id) = params.get("request_id").and_then(Value::as_str) {
-                        let cancel =
-                            c.request(method::REQUESTS_CANCEL, json!({ "request_id": id }));
-                        let _ = tokio::time::timeout(Duration::from_secs(5), cancel).await;
-                    }
-                    return Err(Error::new(ErrorCode::Timeout));
-                }
-                Ok(Err(e)) if e.code == ErrorCode::ServiceUnavailable && attempt == 1 => {
+            let call = c.request(method, params.clone());
+            let result = match timeout_for(method) {
+                Some(d) => tokio::time::timeout(d, call)
+                    .await
+                    .map_err(|_| Error::new(ErrorCode::Timeout))?,
+                None => call.await,
+            };
+            match result {
+                Err(e) if e.code == ErrorCode::ServiceUnavailable && attempt == 1 => {
                     self.reset().await;
                 }
-                Ok(r) => return r,
+                r => return r,
             }
         }
     }
@@ -449,9 +441,9 @@ mod timeout_tests {
     use super::*;
 
     #[test]
-    fn ask_and_enhance_outlive_the_service_limit() {
-        assert!(timeout_for(method::ANSWER) > Duration::from_secs(150));
-        assert!(timeout_for(method::ENHANCE_PROMPT) > Duration::from_secs(240));
-        assert_eq!(timeout_for(method::FOLDERS_LIST), REQUEST_TIMEOUT);
+    fn surveys_wait_for_completion_or_cancel() {
+        assert_eq!(timeout_for(method::ANSWER), None);
+        assert_eq!(timeout_for(method::ENHANCE_PROMPT), None);
+        assert_eq!(timeout_for(method::FOLDERS_LIST), Some(REQUEST_TIMEOUT));
     }
 }

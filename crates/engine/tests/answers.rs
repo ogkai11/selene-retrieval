@@ -437,7 +437,8 @@ async fn a_rough_prompt_is_worked_out_from_every_file_and_goes_on_with_the_reply
         *steps.lock().unwrap(),
         [
             "Looking at all 3 files…",
-            "Reading 3 files…",
+            "Read passages from 3 files so far…",
+            "Read passages from 3 files so far…",
             "Checking what's missing and writing your prompt…"
         ]
     );
