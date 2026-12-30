@@ -473,11 +473,12 @@ impl Desk<'_> {
 }
 
 /// An error no other call will get past: stop the survey and show it. That includes a used-up plan
-/// or a long rate limit; a short one is only this call's bad luck.
+/// or a rate limit without an explicit short retry interval. Some CLIs give
+/// a local reset time in text with no machine-readable delay.
 fn is_final(e: &Error) -> bool {
     let long = Duration::from_secs(15);
     if e.code == ErrorCode::RateLimited {
-        return e.retry_after.is_some_and(|d| d > long);
+        return e.retry_after.is_none_or(|d| d > long);
     }
     matches!(
         e.code,

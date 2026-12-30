@@ -1462,3 +1462,21 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
     );
     assert!(!s.asked.lock().unwrap().iter().any(|q| q.contains('#')));
 }
+
+#[tokio::test]
+async fn a_limit_without_a_short_retry_stops_instead_of_publishing_an_incomplete_survey() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.read = Box::new(|_| Err(Error::new(ErrorCode::RateLimited)));
+    let err = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RateLimited);
+    assert_eq!(m.requests(protocol::READ).len(), 1);
+    assert!(!is_final(
+        &Error::new(ErrorCode::RateLimited).with_retry_after(1)
+    ));
+    assert!(is_final(
+        &Error::new(ErrorCode::RateLimited).with_retry_after(600)
+    ));
+}
