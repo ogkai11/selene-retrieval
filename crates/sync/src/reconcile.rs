@@ -753,6 +753,16 @@ impl Reconciler {
                     (Some(have), Some(now)) if have == low(have) && have == low(now) => {
                         (true, true)
                     }
+                    // macOS catalogs from before the volume id hold `st_dev` (32 bits), which a
+                    // restart can change; in the same place it is the same volume, switched to
+                    // the volume id once (`fsid` module docs).
+                    (Some(have), Some(now))
+                        if cfg!(target_os = "macos")
+                            && have == low(have)
+                            && now & fsid::MAC_VOLUME_ID_BIT != 0 =>
+                    {
+                        (true, true)
+                    }
                     _ => (false, false),
                 };
                 if same_place && same_volume {
@@ -765,11 +775,11 @@ impl Reconciler {
                         (false, other) => other,
                     };
                     if legacy || ws != f.watch_support {
-                        let full = serial.filter(|_| legacy);
+                        let switch = f.volume_serial.zip(serial).filter(|_| legacy);
                         self.catalog.write_blocking(move |c| {
                             let now = sr_catalog::now_ms();
-                            if let Some(full) = full {
-                                folders::upgrade_volume_serial(c, id, full, now)?;
+                            if let Some((from, to)) = switch {
+                                folders::replace_volume_serial(c, id, from, to, now)?;
                             }
                             folders::set_watch_support(c, id, ws, now)?;
                             Ok(())
@@ -787,12 +797,22 @@ impl Reconciler {
                     );
                     RootCheck::Ok { sandbox, canonical }
                 } else {
-                    tracing::warn!(
-                        folder = %f.id,
-                        same_place,
-                        same_volume,
-                        "folder root now resolves elsewhere; marked unavailable"
-                    );
+                    // Once when it flips: an unavailable root is checked again every few seconds.
+                    if f.available {
+                        tracing::warn!(
+                            folder = %f.id,
+                            same_place,
+                            same_volume,
+                            "folder root now resolves elsewhere; marked unavailable"
+                        );
+                    } else {
+                        tracing::debug!(
+                            folder = %f.id,
+                            same_place,
+                            same_volume,
+                            "folder root still resolves elsewhere"
+                        );
+                    }
                     RootCheck::Unavailable(ErrorCode::FolderUnavailable)
                 }
             }

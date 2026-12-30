@@ -23,8 +23,10 @@ pub fn panic_message(p: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Map a store error to the one error model. Disk-full is the only condition with its own
-/// user-facing code ("Not enough disk space" + FreeDiskSpace); everything else is `Internal`.
+/// Map a store error to the one error model. Two conditions have their own code: disk full
+/// ("Not enough disk space" + FreeDiskSpace) and a vector table that references a file no longer
+/// on disk (`Corrupt`: the engine replaces the table and rebuilds it, see
+/// [`is_missing_table_file`]); everything else is `Internal`.
 pub fn store_error(what: &str, e: impl std::fmt::Display) -> Error {
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
@@ -35,10 +37,24 @@ pub fn store_error(what: &str, e: impl std::fmt::Display) -> Error {
         || lower.contains("not enough space on the disk")
     {
         ErrorCode::DiskFull
+    } else if is_missing_table_file(&text) {
+        ErrorCode::Corrupt
     } else {
         ErrorCode::Internal
     };
     Error::new(code).with_detail(format!("{what}: {text}"))
+}
+
+/// Whether a Lance error says a file **inside** a table (data fragment, deletion file or index)
+/// is missing: `Not found: <dir>/vec_<id>.lance/data/<file>.lance`. The table's latest version
+/// references it, so every read and every commit fails the same way from then on; retrying never
+/// helps. Lance reports object-store paths with `/` on every OS. A missing table (`Table '…' was
+/// not found`) has no such path and stays `Internal`.
+pub fn is_missing_table_file(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("not found")
+        && [".lance/data/", ".lance/_deletions/", ".lance/_indices/"]
+            .iter()
+            .any(|d| text.contains(d))
 }
 
 /// Run one LanceDB future under `catch_unwind`, mapping errors and panics.
@@ -81,6 +97,26 @@ fn panicked(what: &str, p: &(dyn Any + Send)) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_file_inside_a_table_is_corrupt() {
+        // Seen on a user's Mac: the hourly prune deleted a fragment a commit then referenced.
+        let lance = "lance error: Not found: Users/u/Library/Application Support/SeleneRetrieval/lance/vec_01m7csfk1m0z0qd0xp6zzdye0f.lance/data/010111000001011110011101bccf4e417fb163e717e2ac8432.lance, /x/lance-io-13.0.0/src/local.rs:273:40";
+        assert_eq!(
+            store_error("lance watermark", lance).code,
+            ErrorCode::Corrupt
+        );
+        let wrapped = "External error: Not found: C:/Users/u/AppData/Local/SeleneRetrieval/lance/vec_x.lance/_indices/5823ccec/index.idx";
+        assert_eq!(store_error("lance count", wrapped).code, ErrorCode::Corrupt);
+        assert_eq!(
+            store_error("lance open", "Table 'vec_x' was not found").code,
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            store_error("lance add", "No space left on device (os error 28)").code,
+            ErrorCode::DiskFull
+        );
+    }
 
     #[test]
     fn blocking_turns_panic_into_internal_error() {

@@ -323,6 +323,39 @@ impl IndexWriter {
         self.prune_pending(&mut st);
     }
 
+    /// Run `f` between batches (no batch starts or commits while it runs): for work that swaps
+    /// the registered tables, such as the engine's damaged-table repair.
+    pub async fn between_batches<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        let _st = self.lock.lock().await;
+        f.await
+    }
+
+    /// Lance version retention for every registered table, between batches. Pruning while a
+    /// batch commits could delete the data files that batch has written but not yet committed,
+    /// so it takes the batch lock like everything else that rewrites a table.
+    pub async fn prune_versions_all(
+        &self,
+        older_than: lancedb::table::optimize::Duration,
+    ) -> Result<()> {
+        let _st = self.lock.lock().await;
+        for s in self.registry.all() {
+            s.vectors.prune_versions(older_than).await?;
+        }
+        Ok(())
+    }
+
+    /// The forced purge (M9 "belt and braces"): compact and prune every registered table and
+    /// merge its keyword index, between batches (the prune deletes every unreferenced file, which
+    /// is only safe with no batch in flight).
+    pub async fn purge_compact_all(&self) -> Result<()> {
+        let _st = self.lock.lock().await;
+        for s in self.registry.all() {
+            s.vectors.compact_and_purge_old_versions().await?;
+            s.lexical.merge_and_gc()?;
+        }
+        Ok(())
+    }
+
     /// Tables waiting for upkeep (maintain or compaction), sorted (tests).
     #[doc(hidden)]
     pub async fn pending_tables(&self) -> Vec<String> {

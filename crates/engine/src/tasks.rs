@@ -136,6 +136,9 @@ async fn maintenance_loop(h: EngineHandle) {
         }
         if let Err(e) = h.run_maintenance_once().await {
             tracing::error!(target: "sr_engine::maintenance", err = %e, "maintenance pass failed");
+            if let Err(re) = h.repair_damaged_vectors(&e).await {
+                tracing::error!(target: "sr_engine::repair", code = %re.code, err = %re, "search index repair failed");
+            }
         }
     }
 }
@@ -163,14 +166,10 @@ pub(crate) async fn maintenance_once(h: &EngineHandle) -> Result<MaintReport, Er
     if overdue > 0 {
         rep.purges_forced = overdue;
         h.drain_writer_now().await?;
-        // Belt and braces: compact + prune every table so no old version keeps the bytes.
-        for s in i.registry.all() {
-            s.vectors.compact_and_purge_old_versions().await?;
-            let lex = s.lexical.clone();
-            tokio::task::spawn_blocking(move || lex.merge_and_gc())
-                .await
-                .map_err(|e| Error::new(ErrorCode::Internal).with_source(e))??;
-        }
+        // Belt and braces: compact + prune every table so no old version keeps the bytes. Under
+        // the writer's batch lock: the prune must never run while a batch commits.
+        let w = i.writer.clone();
+        crate::run_blocking(async move { w.purge_compact_all().await }).await?;
     }
     h.check_purges_completed().await?;
     // M4 (page 30): activity is kept for 7 days.
@@ -246,9 +245,8 @@ pub(crate) async fn maintenance_once(h: &EngineHandle) -> Result<MaintReport, Er
     if do_retention {
         let keep = lancedb::table::optimize::Duration::try_hours(i64::from(hours))
             .unwrap_or_else(lancedb::table::optimize::Duration::zero);
-        for s in i.registry.all() {
-            s.vectors.prune_versions(keep).await?;
-        }
+        let w = i.writer.clone();
+        crate::run_blocking(async move { w.prune_versions_all(keep).await }).await?;
         i.cat
             .write(move |c| jobs::prune_history(c, now, jobs::HISTORY_KEEP_MS))
             .await?;

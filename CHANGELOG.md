@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Only one background service runs per user, also when several AI apps start at the same moment, when the service is just stopping, or when it is slow to start.
 - macOS: an AI app that connected in the instant the service started could be told that the connection is not safe.
+- macOS: folders no longer turn "not available" after a restart of the Mac. A disk is recognised by its own id instead of the number macOS gives it when it is mounted.
+- A damaged search index repairs itself: it is replaced and the files are read again, while exact-word search keeps working.
 - A crash at one exact moment while a new search index was being created left that index unusable.
 - AI apps that follow the current MCP version can subscribe to status changes; the folder list resource now sends its updates too.
 

@@ -504,6 +504,53 @@ async fn purge_removes_data_from_old_lance_versions_and_tantivy_segments() {
     assert!(env.cat.current_chunk_ids(c).len() >= 4);
 }
 
+/// The hourly retention deleted a data file that a batch had written but not committed yet (a
+/// user's Mac): the commit then referenced a missing file and the table failed for good.
+/// Retention keeps unreferenced new files; the purge, which runs between batches, still removes
+/// every one of them.
+#[tokio::test]
+async fn retention_keeps_files_of_a_commit_in_progress_and_the_purge_removes_them() {
+    let env = Env::new(1, AnnConfig::default()).await;
+    let c = env.colls[0];
+    let folder = FolderId::new();
+    for i in 0..3 {
+        env.cat.upsert_text(
+            FileId::new(),
+            folder,
+            c,
+            &format!("f{i}.txt"),
+            &doc("kept", i),
+        );
+        env.writer.drain().await.unwrap();
+    }
+    let s = env.stores(0);
+    assert!(s.vectors.version_count().await.unwrap() > 1);
+    let data = env
+        .dir
+        .path()
+        .join("lance")
+        .join(format!("{}.lance", s.vectors.name()))
+        .join("data");
+    // What a batch has written before its version is committed: referenced by no version yet.
+    let in_flight = data.join("0101in0flight0000000000000000000000000000000000.lance");
+    std::fs::write(&in_flight, b"uncommitted fragment").unwrap();
+
+    let zero = lancedb::table::optimize::Duration::zero();
+    s.vectors.prune_versions(zero).await.unwrap();
+    env.writer.prune_versions_all(zero).await.unwrap();
+    assert_eq!(
+        s.vectors.version_count().await.unwrap(),
+        1,
+        "old versions are still pruned"
+    );
+    assert!(in_flight.exists(), "retention deleted an uncommitted file");
+    env.assert_converged().await;
+
+    env.writer.purge_compact_all().await.unwrap();
+    assert!(!in_flight.exists(), "the purge leaves nothing unreferenced");
+    env.assert_converged().await;
+}
+
 #[tokio::test]
 async fn query_drops_hits_from_stale_file_versions() {
     let env = Env::new(1, AnnConfig::default()).await;

@@ -992,7 +992,23 @@ impl EngineHandle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let resp = run_blocking(async move { searcher.search(&req).await }).await?;
+        let resp = match run_blocking(async move { searcher.search(&req).await }).await {
+            Ok(r) => r,
+            Err(e) => {
+                // A damaged vector table: replace it in the background (the writer may be idle).
+                if e.code == ErrorCode::Corrupt {
+                    let h = self.clone();
+                    let seen = Error::new(ErrorCode::Corrupt)
+                        .with_detail(e.ctx.detail.clone().unwrap_or_default());
+                    self.track_task(tokio::spawn(async move {
+                        if let Err(re) = h.repair_damaged_vectors(&seen).await {
+                            tracing::error!(target: "sr_engine::repair", code = %re.code, err = %re, "search index repair failed");
+                        }
+                    }));
+                }
+                return Err(e);
+            }
+        };
         let hits = resp
             .hits
             .into_iter()
@@ -1099,14 +1115,31 @@ impl EngineHandle {
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<DrainReport, Error> {
         let mut total = DrainReport::default();
+        let mut repaired = false;
         loop {
             let (w, s) = (self.inner.writer.clone(), stop.clone());
-            let b = run_blocking(async move { w.drain_batch(&s).await }).await?;
+            let b = match run_blocking(async move { w.drain_batch(&s).await }).await {
+                Ok(b) => b,
+                // A damaged vector table fails every retry the same way: replace it (once per
+                // call) and go on with the new one.
+                Err(e) if !repaired && e.code == ErrorCode::Corrupt => {
+                    tracing::error!(target: "sr_engine::writer", err = %e, "index commit failed: search index damaged");
+                    if self.repair_damaged_vectors(&e).await? == 0 {
+                        return Err(e);
+                    }
+                    repaired = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             self.after_batch(&b).await?;
             total.absorb(&b);
             if !b.more || b.stopped || b.batches == 0 {
                 break;
             }
+        }
+        if !total.more && !total.stopped {
+            self.repair_finished();
         }
         Ok(total)
     }

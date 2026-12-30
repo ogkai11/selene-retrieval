@@ -729,29 +729,37 @@ async fn build_and_swap(
     //    maintenance; dropping a table it still maintains would fail the writer). The startup
     //    sweep (`gc_dead_tables`) is the backstop.
     if let Some(old) = old_stores {
-        let vectors = deps.vectors.clone();
-        let wait = opts.gc_after;
         let table = old.vectors.clone();
         drop(old);
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            loop {
-                if Arc::strong_count(&table) <= 1 {
-                    let name = table.name().to_string();
-                    drop(table);
-                    if let Err(e) = vectors.drop_table(&name).await {
-                        tracing::warn!(target: "sr_engine::reembed", err = %e, "retired table not dropped yet (startup GC retries)");
-                    }
-                    return;
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
+        drop(drop_when_unused(deps.vectors.clone(), table, opts.gc_after));
     }
     Ok(ReembedOutcome::Swapped {
         old: retired,
         new: id,
         rows,
+    })
+}
+
+/// Drop a retired table once nothing holds it any more (in-flight queries, the writer's upkeep),
+/// at the earliest after `wait`. The startup sweep ([`gc_dead_tables`]) is the backstop.
+pub(crate) fn drop_when_unused(
+    vectors: VectorStore,
+    table: Arc<VectorTable>,
+    wait: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        loop {
+            if Arc::strong_count(&table) <= 1 {
+                let name = table.name().to_string();
+                drop(table);
+                if let Err(e) = vectors.drop_table(&name).await {
+                    tracing::warn!(target: "sr_engine::reembed", err = %e, "retired table not dropped yet (startup GC retries)");
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
     })
 }
 

@@ -997,7 +997,12 @@ impl VectorTable {
 
     /// Physical purge (M9): compact (rewrites fragments without deleted rows), prune every old
     /// version so deleted vectors are gone from disk, then fold the compacted data into the
-    /// indexes. Safe because the daemon is the only process using the data dir (host.lock).
+    /// indexes.
+    ///
+    /// **Only with no write in flight on this table**: the prune also deletes files no version
+    /// references yet, and a commit in progress has written exactly such files. The daemon is the
+    /// only process using the data dir (host.lock); inside it, callers hold the `IndexWriter`'s
+    /// batch lock (the writer itself, or [`crate::index::IndexWriter::purge_compact_all`]).
     pub async fn compact_and_purge_old_versions(&self) -> Result<()> {
         guard::lance(
             "lance compact",
@@ -1010,8 +1015,7 @@ impl VectorTable {
             }),
         )
         .await?;
-        self.prune_versions(lancedb::table::optimize::Duration::zero())
-            .await?;
+        self.prune_all_old_versions().await?;
         guard::lance(
             "lance optimize index",
             self.table
@@ -1019,8 +1023,23 @@ impl VectorTable {
         )
         .await?;
         // the index optimisation made a new version; drop the pre-optimisation one too
-        self.prune_versions(lancedb::table::optimize::Duration::zero())
-            .await
+        self.prune_all_old_versions().await
+    }
+
+    /// Every version but the latest, and every unreferenced file however new (the purge's
+    /// guarantee that nothing of a removed folder stays on disk). See
+    /// [`Self::compact_and_purge_old_versions`] for when this is safe.
+    async fn prune_all_old_versions(&self) -> Result<()> {
+        guard::lance(
+            "lance prune",
+            self.table.optimize(OptimizeAction::Prune {
+                older_than: Some(lancedb::table::optimize::Duration::zero()),
+                delete_unverified: Some(true),
+                error_if_tagged_old_versions: Some(false),
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Merge the small fragments that bounded group commits leave behind (one per commit,
@@ -1038,7 +1057,12 @@ impl VectorTable {
         Ok(())
     }
 
-    /// Retention: delete versions older than `older_than` (nightly job keeps ≤ 1 h).
+    /// Retention: delete versions older than `older_than` (the hourly job keeps ≤ 1 h).
+    ///
+    /// Files no version references are left to Lance's own rule (deleted once they are 7 days
+    /// old): a batch commit in progress has written its data files but not yet the version that
+    /// references them, and deleting those left the table pointing at a missing file
+    /// (`delete_unverified` made the hourly retention race the writer).
     pub async fn prune_versions(
         &self,
         older_than: lancedb::table::optimize::Duration,
@@ -1047,7 +1071,7 @@ impl VectorTable {
             "lance prune",
             self.table.optimize(OptimizeAction::Prune {
                 older_than: Some(older_than),
-                delete_unverified: Some(true),
+                delete_unverified: Some(false),
                 error_if_tagged_old_versions: Some(false),
             }),
         )
