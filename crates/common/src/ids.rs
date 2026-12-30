@@ -78,6 +78,8 @@ ulid_id! {
     TraceId,
     /// Identifies one daemon run's event stream; `seq` values are only comparable within it.
     StreamId,
+    /// One prompt being worked out with the user, step by step (in memory only, Amendment 19).
+    ThreadId,
     /// One vector index (`vector_indexes.id`): a Lance table built by exactly one profile.
     VectorIndexId,
     /// A folder group (M4, page 31): a label over folders that per-app scopes refer to.

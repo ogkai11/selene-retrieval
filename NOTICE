@@ -3,7 +3,7 @@ Copyright 2026 tercumantanumut
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Parts of the retrieval pipeline, the prompt enhancer and the provider list are
+Parts of the retrieval pipeline and the provider list are
 ported from Selene (https://github.com/tercumantanumut/selene), MIT License,
 Copyright (c) 2026 tercumantanumut, by the same author.
 

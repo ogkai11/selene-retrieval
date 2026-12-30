@@ -182,7 +182,12 @@ pub struct ScanStats {
     pub rejected: u64,
     pub errors: u64,
     pub partial: bool,
+    /// [`walker::WalkStats::other_types`]: what the folder holds and search can't see.
+    pub other_types: std::collections::BTreeMap<String, u64>,
 }
+
+/// `other_types` in `folders.stats_json`.
+pub const STAT_OTHER_TYPES: &str = "other_types";
 
 impl ScanStats {
     fn add(&mut self, o: &BatchCounts) {
@@ -206,6 +211,7 @@ impl ScanStats {
             "skipped": self.skipped, "deleted": self.deleted,
             "kept_unseen": self.kept_unseen, "excluded": self.excluded, "rejected": self.rejected,
             "errors": self.errors, "partial": self.partial,
+            STAT_OTHER_TYPES: self.other_types,
         })
     }
 }
@@ -389,6 +395,7 @@ fn record_skip_reason(stats: &mut ScanStats, w: &walker::WalkStats) {
     stats.excluded = w.excluded_default + w.excluded_user + w.not_included + w.secret;
     stats.rejected = w.rejected + w.links_skipped;
     stats.errors = w.errors;
+    stats.other_types = w.other_types.clone();
 }
 
 /// Priority of the jobs a run creates.
@@ -746,6 +753,16 @@ impl Reconciler {
                     (Some(have), Some(now)) if have == low(have) && have == low(now) => {
                         (true, true)
                     }
+                    // macOS catalogs from before the volume id hold `st_dev` (32 bits), which a
+                    // restart can change; in the same place it is the same volume, switched to
+                    // the volume id once (`fsid` module docs).
+                    (Some(have), Some(now))
+                        if cfg!(target_os = "macos")
+                            && have == low(have)
+                            && now & fsid::MAC_VOLUME_ID_BIT != 0 =>
+                    {
+                        (true, true)
+                    }
                     _ => (false, false),
                 };
                 if same_place && same_volume {
@@ -758,11 +775,11 @@ impl Reconciler {
                         (false, other) => other,
                     };
                     if legacy || ws != f.watch_support {
-                        let full = serial.filter(|_| legacy);
+                        let switch = f.volume_serial.zip(serial).filter(|_| legacy);
                         self.catalog.write_blocking(move |c| {
                             let now = sr_catalog::now_ms();
-                            if let Some(full) = full {
-                                folders::upgrade_volume_serial(c, id, full, now)?;
+                            if let Some((from, to)) = switch {
+                                folders::replace_volume_serial(c, id, from, to, now)?;
                             }
                             folders::set_watch_support(c, id, ws, now)?;
                             Ok(())
@@ -780,12 +797,22 @@ impl Reconciler {
                     );
                     RootCheck::Ok { sandbox, canonical }
                 } else {
-                    tracing::warn!(
-                        folder = %f.id,
-                        same_place,
-                        same_volume,
-                        "folder root now resolves elsewhere; marked unavailable"
-                    );
+                    // Once when it flips: an unavailable root is checked again every few seconds.
+                    if f.available {
+                        tracing::warn!(
+                            folder = %f.id,
+                            same_place,
+                            same_volume,
+                            "folder root now resolves elsewhere; marked unavailable"
+                        );
+                    } else {
+                        tracing::debug!(
+                            folder = %f.id,
+                            same_place,
+                            same_volume,
+                            "folder root still resolves elsewhere"
+                        );
+                    }
                     RootCheck::Unavailable(ErrorCode::FolderUnavailable)
                 }
             }

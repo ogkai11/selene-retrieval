@@ -23,7 +23,7 @@ use sr_common::Result;
 use sr_common::error::{Error, ErrorCode, Purpose};
 use tokio_util::sync::CancellationToken;
 
-use super::limiter::Limiter;
+use super::limiter::{BACKGROUND, Limiter, SOMEBODY_WAITS};
 use crate::privacy::{EgressCtx, EgressRecord, PrivacyGate};
 
 #[derive(Clone)]
@@ -127,7 +127,18 @@ impl Egress {
         if cancel.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled));
         }
-        self.limiter.acquire(cancel).await?;
+        let patience = if purpose == Purpose::EmbedDoc {
+            BACKGROUND
+        } else {
+            SOMEBODY_WAITS
+        };
+        self.limiter
+            .acquire(patience, cancel)
+            .await
+            .map_err(|e| match e.code {
+                ErrorCode::RateLimited => e.with_provider(self.provider_name.clone()),
+                _ => e,
+            })?;
         // Consent may have been revoked while we waited for a slot.
         self.check(purpose)?;
         self.gate.audit_ctx(&EgressRecord {
@@ -138,15 +149,16 @@ impl Egress {
             ctx: ctx.clone(),
         });
         let fut = make();
+        // Survey readers and map graders have no wall-clock cutoff. Keep cancellation,
+        // consent, pacing and the HTTP transport's connect and idle protections.
         let res = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Error::new(ErrorCode::Cancelled)),
-            r = tokio::time::timeout(timeout, fut) => match r {
-                Ok(r) => r,
-                Err(_) => Err(Error::new(ErrorCode::Timeout)
+            r = fut => r,
+            () = tokio::time::sleep(timeout), if purpose != Purpose::Survey =>
+                Err(Error::new(ErrorCode::Timeout)
                     .with_provider(self.provider_name.clone())
                     .with_detail(format!("no answer from {host} within {} s", timeout.as_secs()))),
-            },
         };
         if let Err(e) = &res
             && e.code == ErrorCode::RateLimited

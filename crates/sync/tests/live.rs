@@ -806,6 +806,57 @@ fn legacy_32_bit_volume_serial_is_upgraded_not_treated_as_another_drive() {
     ));
 }
 
+/// macOS builds before the volume id stored `st_dev`, which changed across a restart on a user's
+/// Mac: the folder stayed "unavailable" (resolves elsewhere) for good. Now the stored `st_dev`,
+/// even a stale one, is switched to the volume id in place, folder and files.
+#[test]
+#[cfg(target_os = "macos")]
+fn mac_st_dev_volume_serial_is_switched_to_the_volume_id_after_a_restart() {
+    let fx = setup();
+    let root = fx.dir("vs-mac");
+    write(&root, "a.md", "a");
+    let exec = Arc::new(FakeExec::new(&fx.cat));
+    let svc = fx.service(exec, 1, fast_cfg());
+    let id = add(svc.reconciler(), &fx, &root);
+    svc.reconciler()
+        .scan_blocking(id, RunTrigger::Manual, &CancellationToken::new())
+        .unwrap();
+    let vol = fx.folder(id).volume_serial.unwrap();
+    assert_ne!(
+        vol & sr_sync::fsid::MAC_VOLUME_ID_BIT,
+        0,
+        "new folders store the volume id"
+    );
+    let file = file_id(&fx, id, "a.md").unwrap();
+    // What an earlier build stored, after a restart handed the volume another device number.
+    let stale_dev = sr_catalog::model::vs_to_sql(0x0100_000D);
+    fx.cat
+        .write_blocking(move |c| {
+            c.execute("UPDATE folders SET volume_serial = ?1", [stale_dev])
+                .map_err(sr_catalog::map_db_err)?;
+            c.execute("UPDATE files SET volume_serial = ?1", [stale_dev])
+                .map_err(sr_catalog::map_db_err)?;
+            Ok(())
+        })
+        .unwrap();
+    let f = fx.folder(id);
+    assert!(matches!(
+        svc.reconciler().check_root(&f).unwrap(),
+        sr_sync::reconcile::RootCheck::Ok { .. }
+    ));
+    let f = fx.folder(id);
+    assert!(f.available);
+    assert_eq!(f.volume_serial, Some(vol), "switched in place");
+    let hit = fx
+        .cat
+        .read(move |c| {
+            let fid = sr_sync::fsid::identity(&root.join("a.md")).unwrap().file_id;
+            files::file_by_identity(c, id, vol, fid)
+        })
+        .unwrap();
+    assert_eq!(hit.map(|r| r.id), Some(file), "file rows switched too");
+}
+
 // ------------------------------------------------------------------------------- scheduler
 
 /// Folders the watcher doesn't serve (scheduled mode here) reconnect through the scheduler tick.

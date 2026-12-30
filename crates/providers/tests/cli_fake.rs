@@ -124,6 +124,7 @@ fn req(text: &str) -> ChatRequest {
         ],
         max_tokens: None,
         temperature: None,
+        effort: None,
         purpose: Purpose::Answer,
         egress: Default::default(),
     }
@@ -251,6 +252,14 @@ async fn claude_failures_map_to_plain_codes() {
     );
     let e = l.chat_stream(&req("x"), &c).await.err().unwrap();
     assert_eq!(e.code, ErrorCode::RateLimited);
+    // The plan is used up for a while: the next call says so at once and starts no program.
+    std::fs::remove_file(f.path("stdin.txt")).unwrap();
+    let t0 = Instant::now();
+    let e = l.chat(&req("x"), &c).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RateLimited);
+    assert!(e.retry_after.is_some() && t0.elapsed() < Duration::from_secs(1));
+    assert!(!f.path("stdin.txt").exists());
+    let l = llm(CliKind::Claude, &f.exe, granted(CliKind::Claude));
     // A tool call is never expected: the run is stopped.
     f.put(
         "stream.jsonl",

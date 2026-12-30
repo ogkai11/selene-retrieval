@@ -51,6 +51,14 @@ pub const OUT_REL: &str = "crates/providers/data/selene-providers.json";
 /// Amendment 10.1). Every other policy row is enabled.
 const DISABLED: &[(&str, &str)] = &[("antigravity", "not_allowed_by_vendor")];
 
+/// Provider, optional map grader, passage reader (Amendment 19). Without an explicit
+/// grader the reader grades the map too.
+const READERS: &[(&str, Option<&str>, &str)] = &[
+    ("anthropic", Some("claude-haiku-5-5"), "claude-sonnet-5-6"),
+    ("claudecode", Some("claude-haiku-5-5"), "claude-sonnet-5-6"),
+    ("codex", None, "gpt-6-luna"),
+];
+
 /// Display order (intake): Claude, Codex first, then Kimi, DeepSeek, OpenRouter, then the rest in
 /// Selene's union order.
 const ORDER_FIRST: &[&str] = &["anthropic", "codex", "kimi", "deepseek", "openrouter"];
@@ -354,6 +362,11 @@ pub struct ProviderRow {
     pub default_model: Option<String>,
     /// Selene `UTILITY_MODELS[id]`.
     pub utility_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweep_model: Option<&'static str>,
+    /// [`READERS`]: reads files in parallel (omitted when there is no row).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_model: Option<&'static str>,
     /// The model picker's list (CLI sign-in rows; omitted when empty).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelRow>,
@@ -770,6 +783,8 @@ pub fn build_manifest(reg: &Registry) -> Manifest {
                             .collect(),
                         default_model,
                         utility_model,
+                        sweep_model: READERS.iter().find(|r| r.0 == id).and_then(|r| r.1),
+                        reader_model: READERS.iter().find(|r| r.0 == id).map(|r| r.2),
                         models,
                         discovery: p.discovery,
                         validation: (!off).then_some(p.validation),
@@ -801,6 +816,8 @@ pub fn build_manifest(reg: &Registry) -> Manifest {
                     base_url_by_model: BTreeMap::new(),
                     default_model,
                     utility_model,
+                    sweep_model: None,
+                    reader_model: None,
                     models: Vec::new(),
                     discovery: Discovery::Registry,
                     validation: None,

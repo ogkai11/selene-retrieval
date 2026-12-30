@@ -342,3 +342,80 @@ pub fn hydrate(conn: &Connection, ids: &[ChunkId]) -> Result<Vec<Hydrated>> {
     }
     Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
 }
+
+/// One indexed file without its text (the survey's map, Amendment 19).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedFile {
+    pub file_id: FileId,
+    pub rel_path: String,
+    /// Extension without the dot, as stored.
+    pub ext: String,
+    pub content_hash: ContentHash,
+}
+
+/// Every file of `folder_id` that has indexed text, in path order.
+pub fn indexed_files(conn: &Connection, folder_id: FolderId) -> Result<Vec<IndexedFile>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT f.id, f.rel_path, f.ext, f.content_hash FROM files f
+             WHERE f.folder_id = ?1 AND f.content_hash IS NOT NULL
+               AND EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id AND c.file_version = f.version)
+             ORDER BY f.rel_path",
+        )
+        .db()?;
+    st.query_map([folder_id.to_bytes()], |r| {
+        Ok(IndexedFile {
+            file_id: r.file_id(0)?,
+            rel_path: r.get(1)?,
+            ext: r.get(2)?,
+            content_hash: ContentHash::from_bytes(r.get(3)?),
+        })
+    })
+    .db()?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .db()
+}
+
+/// A stretch of a file's indexed text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextPiece {
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub line_start: u32,
+    pub text: String,
+}
+
+/// The indexed text of one file's current version, in order. Neighbours overlap (the chunks do);
+/// `byte_start` / `byte_end` say by how much.
+pub fn file_pieces(conn: &Connection, file_id: FileId) -> Result<Vec<TextPiece>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT c.byte_start, c.byte_end, c.line_start, t.zstd, t.bytes
+             FROM chunks c JOIN files f ON f.id = c.file_id AND f.version = c.file_version
+             JOIN chunk_text t ON t.text_hash = c.text_hash
+             WHERE c.file_id = ?1 ORDER BY c.ord",
+        )
+        .db()?;
+    let rows = st
+        .query_map([file_id.to_bytes()], |r| {
+            Ok((
+                r.get::<_, u64>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, usize>(4)?,
+            ))
+        })
+        .db()?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (byte_start, byte_end, line_start, z, bytes) = row.db()?;
+        out.push(TextPiece {
+            byte_start,
+            byte_end,
+            line_start,
+            text: decompress_text(&z, bytes)?,
+        });
+    }
+    Ok(out)
+}

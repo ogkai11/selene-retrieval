@@ -29,6 +29,22 @@ use tokio::sync::mpsc;
 use crate::EngineHandle;
 use crate::bus::EventBus;
 
+/// Readers at the same time: an API key's rate limit, or a model on this computer (it would only
+/// queue). For a sign-in program see [`cli_readers`].
+const PARALLEL_API: usize = 8;
+#[cfg(feature = "remote")]
+const PARALLEL_LOCAL: usize = 2;
+
+/// Sign-in programs at the same time. Each is its own process and takes about 250 MB for the
+/// seconds it runs (measured, docs/09 §4), so together they get a quarter of the memory that is
+/// free right now.
+#[cfg(feature = "remote")]
+pub(crate) fn cli_readers(free: Option<u64>) -> usize {
+    const EACH: u64 = 250 << 20;
+    free.map_or(4, |b| usize::try_from(b / 4 / EACH).unwrap_or(usize::MAX))
+        .clamp(3, 16)
+}
+
 /// A chat provider given by the embedder of the engine (tests, the eval bench): used instead of
 /// connecting the configured remote provider.
 #[derive(Clone)]
@@ -53,6 +69,11 @@ pub struct LlmSlot {
     pub display_name: String,
     /// The user's model, else empty (the provider's registry default is used).
     pub model: String,
+    pub sweeper: String,
+    /// The provider's model for reading many files at once (empty = `model`).
+    pub reader: String,
+    /// Requests at the same time that suit this provider ([`sr_core::scout::ScoutConfig`]).
+    pub parallel: usize,
     pub llm: Arc<dyn LlmProvider>,
 }
 
@@ -522,6 +543,9 @@ impl EngineHandle {
                 provider_id: o.provider_id.clone(),
                 display_name: o.display_name.clone(),
                 model: s.provider.default_model.clone().unwrap_or_default(),
+                sweeper: String::new(),
+                reader: String::new(),
+                parallel: PARALLEL_API,
                 llm: o.llm.clone(),
             }),
             (_, Some(id)) => match self.connect_remote(id, &s).await {
@@ -532,6 +556,15 @@ impl EngineHandle {
                 }
             },
         };
+        let slot = slot.map(|mut x| {
+            if let Some(r) = &self.inner().cfg.sweep_model {
+                x.sweeper.clone_from(r);
+            }
+            if let Some(r) = &self.inner().cfg.reader_model {
+                x.reader.clone_from(r);
+            }
+            x
+        });
         let key =
             |s: &Option<LlmSlot>| s.as_ref().map(|x| (x.provider_id.clone(), x.model.clone()));
         let changed = {
@@ -567,6 +600,13 @@ impl EngineHandle {
             provider_id: h.id().to_string(),
             display_name: h.display_name().to_string(),
             model: s.provider.default_model.clone().unwrap_or_default(),
+            sweeper: spec.sweeper().to_string(),
+            reader: spec.reader().to_string(),
+            parallel: if spec.auth_kind == Some(sr_providers::registry::AuthKind::NoneLocal) {
+                PARALLEL_LOCAL
+            } else {
+                PARALLEL_API
+            },
             llm: Arc::new(h.resilient_llm()),
         })
     }
@@ -971,6 +1011,7 @@ impl EngineHandle {
                     for p in Purpose::ALL {
                         privacy::revoke_consent(c, &id2, *p)?;
                     }
+                    meta::delete(c, &crate::answers::survey_declined_key(&id2))?;
                     meta::delete(c, PROVIDER_META_KEY)
                 })
                 .await?;
@@ -1023,9 +1064,19 @@ impl EngineHandle {
         let group: Vec<Purpose> = sr_providers::consent_group(s.purpose).to_vec();
         let (id, allowed, g2) = (s.provider.clone(), s.allowed, group.clone());
         let now = now_ms();
+        // A thorough answer works without it, so a "Don't allow" must not be asked again and again.
+        let declined = (s.purpose == Purpose::Survey)
+            .then(|| crate::answers::survey_declined_key(&s.provider));
         self.inner()
             .cat
             .write(move |c| {
+                if let Some(key) = &declined {
+                    if allowed {
+                        meta::delete(c, key)?;
+                    } else {
+                        meta::set(c, key, "1")?;
+                    }
+                }
                 for p in &g2 {
                     if allowed {
                         privacy::grant_consent(c, &id, *p, now)?;
@@ -1099,4 +1150,15 @@ pub(crate) fn default_secrets() -> Arc<dyn SecretStore> {
         }
     }
     Arc::new(sr_providers::MemorySecretStore::new())
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod tests {
+    #[test]
+    fn sign_in_readers_leave_memory_for_everything_else() {
+        const GIB: u64 = 1 << 30;
+        let readers = |gib| super::cli_readers(Some(gib * GIB));
+        assert_eq!([2, 6, 64].map(readers), [3, 6, 16]);
+        assert_eq!(super::cli_readers(None), 4);
+    }
 }

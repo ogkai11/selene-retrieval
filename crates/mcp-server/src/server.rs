@@ -4,7 +4,10 @@
 //!   renderer (title + body + agent phrasing of the action) and `structuredContent`
 //!   `{code, retryable, retry_after}`; bad arguments → JSON-RPC `-32602` (§2.5).
 //! * Resources: `sr://status` (status snapshot + plain summary) and `sr://folders`; a session that
-//!   subscribes gets `notifications/resources/updated` when status changes (push, P1.5).
+//!   subscribes to one gets `notifications/resources/updated` when folders change (push, P1.5).
+//! * Subscriptions: MCP 2026-07-28 clients opt in to notifications with one `subscriptions/listen`
+//!   request ([`ServerHandler::listen`]); older ones get them on the session (`initialize`, then
+//!   `resources/subscribe`). A client gets one kind, never both.
 //! * Progress: `context_search`, `sync_folder` and `context_answer` send
 //!   `notifications/progress` when the request carries a progress token.
 //! * Tool list (U17, R-UX29, Amendment 16): `context_search` and `list_folders` always;
@@ -17,10 +20,12 @@
 //!   the provider request at once (nothing more is billed).
 //! * Logging: tool name, duration and outcome only. Query, file and chunk text are never logged.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rmcp::model::SubscriptionFilter;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
@@ -28,9 +33,10 @@ use rmcp::model::{
     ResourceContents, ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig,
     SubscribeRequestParams, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, Peer, RoleServer, ServerHandler};
 use serde_json::{Value, json};
+use sr_common::api::{RequestKind, RequestPhase, RequestStep};
 use sr_common::error::Error;
 use sr_common::events::{EngineEvent, FolderStatus};
 use sr_common::ids::FolderId;
@@ -42,6 +48,8 @@ use crate::tools::{self, NoParams, SearchParams, SyncParams};
 
 pub const RESOURCE_STATUS: &str = "sr://status";
 pub const RESOURCE_FOLDERS: &str = "sr://folders";
+/// Both change with the folders' state.
+const RESOURCES: [&str; 2] = [RESOURCE_STATUS, RESOURCE_FOLDERS];
 
 /// Longest `sync_folder` wait when the caller asked for progress.
 pub const SYNC_WAIT_MAX: Duration = Duration::from_secs(10 * 60);
@@ -98,7 +106,8 @@ pub struct McpServer {
     slot: EngineSlot,
     /// Handshake `client_id` of the connection (approval requests name the asking app).
     client_id: String,
-    subscribed_status: Arc<AtomicBool>,
+    /// Resources this session wants to hear about.
+    subscribed: Arc<Mutex<BTreeSet<String>>>,
     watcher_started: Arc<AtomicBool>,
     tools_watcher_started: Arc<AtomicBool>,
 }
@@ -114,7 +123,7 @@ impl McpServer {
         Self {
             slot,
             client_id: "mcp".into(),
-            subscribed_status: Arc::new(AtomicBool::new(false)),
+            subscribed: Arc::default(),
             watcher_started: Arc::new(AtomicBool::new(false)),
             tools_watcher_started: Arc::new(AtomicBool::new(false)),
         }
@@ -234,12 +243,19 @@ impl McpServer {
             Ok(v) => v,
             Err(e) => return Ok(tool_error(&e)),
         };
+        let folders = args.folder_ids.clone();
         let r = engine.search(args).await;
+        // A paused folder or a half-built index gives stale or partial results: say so, or the
+        // agent takes them for the whole truth.
+        let notes = engine
+            .index_notes(folders.as_deref(), false)
+            .await
+            .unwrap_or_default();
         Self::progress(peer, &token, 1.0, Some(1.0), "Done").await;
         Ok(match r {
             Ok(out) => ok_structured(
-                tools::search_structured(&out, debug),
-                tools::search_text(&out, &query),
+                tools::with_notes(tools::search_structured(&out, debug), &notes),
+                tools::search_text(&out, &query) + &tools::notes_text(&notes),
             ),
             Err(e) => tool_error(&e),
         })
@@ -380,6 +396,7 @@ impl McpServer {
                                 | FolderStatus::SyncedWithErrors
                                 | FolderStatus::Partial
                                 | FolderStatus::Error
+                                | FolderStatus::Paused
                                 | FolderStatus::Unavailable
                         )
                     {
@@ -461,31 +478,20 @@ impl McpServer {
             Err(e) => return Ok(tool_error(&e)),
         };
         let question = args.question.clone();
-        Self::progress(peer, &token, 0.0, None, "Searching your files…").await;
-        let (tx, mut rx) =
-            tokio::sync::mpsc::unbounded_channel::<sr_engine::answers::AnswerPhase>();
-        let report: Arc<dyn Fn(sr_engine::answers::AnswerPhase) + Send + Sync> =
-            Arc::new(move |ph| {
-                let _ = tx.send(ph);
-            });
+        let line = |s: RequestStep| s.line(RequestKind::Answer);
+        let first = RequestStep::new(RequestPhase::Searching);
+        Self::progress(peer, &token, 0.0, None, &line(first)).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RequestStep>();
+        let report: sr_engine::answers::Report = Arc::new(move |s| {
+            let _ = tx.send(s);
+        });
         let fwd = {
             let (peer, token) = (peer.clone(), token.clone());
             tokio::spawn(async move {
                 let mut step = 0.0;
-                while let Some(ph) = rx.recv().await {
+                while let Some(s) = rx.recv().await {
                     step += 1.0;
-                    let msg = match ph {
-                        sr_engine::answers::AnswerPhase::ReadingFiles { .. } => {
-                            "Reading your files…".to_string()
-                        }
-                        sr_engine::answers::AnswerPhase::Writing => {
-                            "Writing the answer…".to_string()
-                        }
-                        sr_engine::answers::AnswerPhase::SearchingAgain { round, max } => {
-                            format!("Searching again (round {round} of {max})…")
-                        }
-                    };
-                    Self::progress(&peer, &token, step, None, &msg).await;
+                    Self::progress(&peer, &token, step, None, &line(s)).await;
                 }
             })
         };
@@ -500,41 +506,18 @@ impl McpServer {
         })
     }
 
-    /// Re-announce the tool list whenever the usable set changes (U17, R-UX29).
+    /// Re-announce the tool list on the session of a client that said `initialize` (U17, R-UX29).
+    /// A 2026-07-28 client never does; it asks with `subscriptions/listen`.
     fn start_tools_watcher(&self, peer: Peer<RoleServer>) {
-        if self.tools_watcher_started.swap(true, Ordering::SeqCst) {
+        if peer.peer_info().is_none() || self.tools_watcher_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut rx = self.slot.bus().subscribe();
         let slot = self.slot.clone();
         tokio::spawn(async move {
-            let mut last = slot.tool_flags();
-            loop {
-                let relevant = match rx.recv().await {
-                    Ok(ev) => matches!(
-                        ev.payload,
-                        EngineEvent::SettingsChanged
-                            | EngineEvent::HostState { .. }
-                            | EngineEvent::ProviderHealth { .. }
-                    ),
-                    // Missed events: re-check.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                    Err(_) => break,
-                };
-                if !relevant {
-                    continue;
-                }
-                // Settings writes come in bursts; let them settle first.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let now = slot.tool_flags();
-                if now != last {
-                    last = now;
-                    tracing::info!(target: "sr_mcp::session", answer = now.answer, add_folder = now.add_folder, sync_folder = now.sync_folder, "tool list changed");
-                    if peer.notify_tool_list_changed().await.is_err() {
-                        break;
-                    }
-                }
-            }
+            watch_tools(slot, || async {
+                peer.notify_tool_list_changed().await.is_ok()
+            })
+            .await;
         });
     }
 
@@ -574,47 +557,108 @@ impl McpServer {
         })
     }
 
-    /// Watches the bus and sends `resources/updated` for `sr://status` while subscribed.
+    /// `resources/updated` for the subscribed resources, on the session.
     fn start_status_watcher(&self, peer: Peer<RoleServer>) {
         if self.watcher_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut rx = self.slot.bus().subscribe();
-        let flag = self.subscribed_status.clone();
+        let (slot, subscribed) = (self.slot.clone(), self.subscribed.clone());
+        let wanted = move || match subscribed.lock() {
+            Ok(s) => s.clone(),
+            Err(e) => e.into_inner().clone(),
+        };
         tokio::spawn(async move {
-            loop {
-                let ev = match rx.recv().await {
-                    Ok(ev) => ev,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                };
-                let relevant = matches!(
-                    ev.payload,
-                    EngineEvent::FolderStatusChanged { .. }
-                        | EngineEvent::PurgeCompleted { .. }
-                        | EngineEvent::HostState { .. }
-                        | EngineEvent::IndexProgress { .. }
-                        | EngineEvent::IndexSwapped { .. }
-                        | EngineEvent::CatchUpProgress { .. }
-                        | EngineEvent::Notice { .. }
-                        | EngineEvent::GpuFullscreenWait { .. }
-                        | EngineEvent::ConsentNeeded { .. }
-                );
-                if !relevant || !flag.load(Ordering::SeqCst) {
-                    continue;
-                }
-                // Coalesce bursts (progress events) into one notification per second.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                while rx.try_recv().is_ok() {}
-                if peer
-                    .notify_resource_updated(ResourceUpdatedNotificationParam::new(RESOURCE_STATUS))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            watch_status(
+                slot,
+                || !wanted().is_empty(),
+                || async {
+                    for uri in wanted() {
+                        let p = ResourceUpdatedNotificationParam::new(uri);
+                        if peer.notify_resource_updated(p).await.is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .await;
         });
+    }
+
+    fn subscriptions(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.subscribed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Calls `notify` whenever the set of usable tools changes, until it returns `false` (client gone).
+async fn watch_tools<F: Future<Output = bool>>(slot: EngineSlot, notify: impl Fn() -> F) {
+    let mut rx = slot.bus().subscribe();
+    let mut last = slot.tool_flags();
+    loop {
+        let relevant = match rx.recv().await {
+            Ok(ev) => matches!(
+                ev.payload,
+                EngineEvent::SettingsChanged
+                    | EngineEvent::HostState { .. }
+                    | EngineEvent::ProviderHealth { .. }
+            ),
+            // Missed events: re-check.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+            Err(_) => return,
+        };
+        if !relevant {
+            continue;
+        }
+        // Settings writes come in bursts; let them settle first.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let now = slot.tool_flags();
+        if now != last {
+            last = now;
+            tracing::info!(target: "sr_mcp::session", answer = now.answer, add_folder = now.add_folder, sync_folder = now.sync_folder, "tool list changed");
+            if !notify().await {
+                return;
+            }
+        }
+    }
+}
+
+/// Calls `notify` when the status changes while `on()`, at most once a second, until it returns
+/// `false`.
+async fn watch_status<F: Future<Output = bool>>(
+    slot: EngineSlot,
+    on: impl Fn() -> bool,
+    notify: impl Fn() -> F,
+) {
+    let mut rx = slot.bus().subscribe();
+    loop {
+        let ev = match rx.recv().await {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => return,
+        };
+        let relevant = matches!(
+            ev.payload,
+            EngineEvent::FolderStatusChanged { .. }
+                | EngineEvent::PurgeCompleted { .. }
+                | EngineEvent::HostState { .. }
+                | EngineEvent::IndexProgress { .. }
+                | EngineEvent::IndexSwapped { .. }
+                | EngineEvent::CatchUpProgress { .. }
+                | EngineEvent::Notice { .. }
+                | EngineEvent::GpuFullscreenWait { .. }
+                | EngineEvent::ConsentNeeded { .. }
+        );
+        if !relevant || !on() {
+            continue;
+        }
+        // Coalesce bursts (progress events) into one notification per second.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        while rx.try_recv().is_ok() {}
+        if !notify().await {
+            return;
+        }
     }
 }
 
@@ -633,11 +677,67 @@ impl ServerHandler for McpServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Selene Retrieval searches the folders the user added in the Selene Retrieval app. \
-             Use `context_search` to find passages in them by meaning and by exact words. \
-             When `context_answer` is available, it writes a cited answer from the user's files. \
+            "Selene Retrieval knows every file in the folders the user added in its app. \
+             Before you explore those folders by hand, ask it: one `context_answer` call (when it \
+             is available) looks at every file and returns the places that matter with path and \
+             lines, and names what does not exist. Describe the whole question or task in it. \
+             Use `context_search` to find passages by meaning and by exact words. \
+             Results carry `notes` when the index is out of date or can't see something. \
              Folders are added only by the user in the app.",
         )
+    }
+
+    /// MCP 2026-07-28: everything this server can announce may be subscribed to (rmcp trims the
+    /// request to the capabilities above).
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        Some(requested.clone())
+    }
+
+    /// One `subscriptions/listen` stream: runs until the client ends it.
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
+        let (sink, accepted) = (context.sink(), context.accepted());
+        let tools = async {
+            if accepted.tools_list_changed == Some(true) {
+                watch_tools(self.slot.clone(), || async {
+                    sink.notify_tool_list_changed().await.is_ok()
+                })
+                .await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let status = async {
+            let wanted: Vec<&String> = accepted
+                .resource_subscriptions
+                .iter()
+                .flatten()
+                .filter(|u| RESOURCES.contains(&u.as_str()))
+                .collect();
+            if !wanted.is_empty() {
+                watch_status(
+                    self.slot.clone(),
+                    || true,
+                    || async {
+                        for uri in &wanted {
+                            if sink.notify_resource_updated(uri.as_str()).await.is_err() {
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                )
+                .await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = context.cancelled() => {}
+            () = tools => {}
+            () = status => {}
+        }
+        Ok(())
     }
 
     async fn on_initialized(&self, context: rmcp::service::NotificationContext<RoleServer>) {
@@ -778,11 +878,9 @@ impl ServerHandler for McpServer {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        if request.uri == RESOURCE_STATUS {
-            self.subscribed_status.store(true, Ordering::SeqCst);
+        if RESOURCES.contains(&request.uri.as_str()) {
+            self.subscriptions().insert(request.uri);
             self.start_status_watcher(context.peer.clone());
-            Ok(())
-        } else if request.uri == RESOURCE_FOLDERS {
             Ok(())
         } else {
             Err(McpError::resource_not_found(
@@ -798,9 +896,7 @@ impl ServerHandler for McpServer {
         request: UnsubscribeRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        if request.uri == RESOURCE_STATUS {
-            self.subscribed_status.store(false, Ordering::SeqCst);
-        }
+        self.subscriptions().remove(&request.uri);
         Ok(())
     }
 }

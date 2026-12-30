@@ -88,7 +88,7 @@ fn five_bridge_race_x10_gives_exactly_one_daemon() {
         assert!(launches >= 1);
         if launches > 1 || starts.len() > 1 {
             record(&format!(
-                "race round {round}: NOTE extra launcher runs/starts (relaunch after 3 s under load); duplicates exited via host.lock"
+                "race round {round}: NOTE extra launcher runs/starts (relaunch under load); duplicates exited via host.lock"
             ));
         }
     }
@@ -220,6 +220,90 @@ fn second_daemon_is_refused() {
     assert!(log.contains("pipe create failed"), "{log}");
     assert_eq!(env.markers("owner"), BTreeSet::from([first]));
     assert!(alive(first));
+}
+
+fn launcher_runs(env: &TestEnv) -> usize {
+    env.log("launch.log").matches("launch start").count()
+}
+
+/// `host.lock` held and no pipe: a daemon is starting or draining. Waiting for it never launches
+/// another one, however long it takes; the plain error comes at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_launch_while_a_daemon_without_a_pipe_holds_the_host_lock() {
+    let _s = serial();
+    let env = TestEnv::new("hostbusy");
+    let held = sr_client::sys::lock_file(&env.dir.join(sr_client::naming::HOST_LOCK), false)
+        .unwrap()
+        .expect("free");
+    let mut o = env.opts(sr_common::protocol::ConnKind::App);
+    o.timeout = Duration::from_secs(2);
+    let t = Instant::now();
+    let e = sr_client::attach(&o).await.unwrap_err();
+    assert_eq!(e.code, sr_common::error::ErrorCode::ServiceUnavailable);
+    assert!(
+        t.elapsed() >= o.timeout * 3,
+        "gave up after {:?}",
+        t.elapsed()
+    );
+    assert_eq!(launcher_runs(&env), 0);
+    assert!(env.markers("start").is_empty(), "no daemon was started");
+    drop(held);
+}
+
+/// The draining daemon lets go of `host.lock`: the waiting client launches exactly one new daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_launch_once_the_draining_daemon_is_gone() {
+    let _s = serial();
+    let env = TestEnv::new("hostdrain");
+    let held = sr_client::sys::lock_file(&env.dir.join(sr_client::naming::HOST_LOCK), false)
+        .unwrap()
+        .expect("free");
+    let o = env.opts(sr_common::protocol::ConnKind::App);
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+    });
+    let c = sr_client::attach(&o).await.unwrap();
+    release.await.unwrap();
+    assert!(c.elapsed >= Duration::from_secs(2), "{:?}", c.elapsed);
+    assert!(
+        matches!(c.path, sr_client::AttachPath::Launched { launches: 1, .. }),
+        "{:?}",
+        c.path
+    );
+    assert_eq!(launcher_runs(&env), 1);
+    assert_eq!(env.markers("start"), BTreeSet::from([c.daemon_pid]));
+}
+
+/// Clients that probe `host.lock` while they wait never make a starting daemon believe that
+/// another one owns the data folder.
+#[test]
+fn probing_the_host_lock_never_turns_a_daemon_away() {
+    let _s = serial();
+    let env = TestEnv::new("hostprobe");
+    let path = env.dir.join(sr_client::naming::HOST_LOCK);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probers: Vec<_> = (0..4)
+        .map(|_| {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(sr_client::sys::lock_file(&path, false).unwrap());
+                    std::thread::sleep(Duration::from_millis(5)); // the client's shortest pause
+                }
+            })
+        })
+        .collect();
+    for _ in 0..5 {
+        let pid = env.start_daemon(&[]);
+        assert!(alive(pid));
+        env.kill_daemons();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for p in probers {
+        p.join().unwrap();
+    }
+    assert!(!env.log("daemon.log").contains("host.lock held"));
 }
 
 /// Bridge cold start (`--version`), cold attach (daemon launched) and warm attach timings.

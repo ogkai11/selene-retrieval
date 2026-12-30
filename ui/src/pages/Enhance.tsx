@@ -1,37 +1,70 @@
-// Page 28 · Prompt Enhancer: turn a rough prompt into a better one with context from the user's
-// folders. Only the prompt and the scope are sent (OQ-43). Reachable from "More" only once a
-// provider exists (D-21); a direct visit without one shows the empty state.
-import { useId, useState } from "react";
+// Page 28 · Prompt Enhancer: turn a rough prompt into one an AI can start from, with what matters
+// from the user's folders, then keep improving it version by version. Reachable from "More" only
+// once a provider exists (D-21); a direct visit without one shows the empty state.
+import { useEffect, useId, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { commands, type ConsentRow, type EnhanceView, type UiError } from "@/bindings";
 import { useProviderStatus } from "@/components/ConsentDialog";
 import { EmptyState } from "@/components/EmptyState";
-import { ErrorPanel } from "@/components/ErrorPanel";
 import { ScopeMenu } from "@/components/ScopeMenu";
 import { Button } from "@/components/ui/button";
-import { Card, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
-import { asUiError, CONSENTS_KEY, copyText, newRequestId, queryClient, unwrap, useAppView } from "@/lib/app";
+import { Card } from "@/components/ui/card";
+import { useAppView } from "@/lib/app";
+import { clearRoughPrompt, enhanceStore, setRoughPrompt, setScope, startEnhance, type Run } from "@/lib/enhance";
 import { thousands } from "@/lib/format";
-import { askConsent, requestLineStore, setRequestLine, useStore } from "@/lib/store";
-import { ClipboardCopy, Info, Sparkles, Square } from "lucide-react";
+import { isMac } from "@/lib/platform";
+import { requestLineStore, useStore } from "@/lib/store";
+import { ResultCard } from "@/pages/enhance/ResultCard";
+import { RunStatus } from "@/pages/enhance/RunStatus";
+import { Sparkles } from "lucide-react";
 
-type State =
-  | { kind: "idle" }
-  | { kind: "working"; id: string }
-  | { kind: "done"; result: EnhanceView }
-  | { kind: "stopped" }
-  | { kind: "error"; error: UiError };
+/** Page 28: phase lines and the outcome are announced once; the prompt itself never is. */
+function spoken(run: Run, line: string): string {
+  switch (run.kind) {
+    case "working":
+      return line;
+    case "done":
+      return "Improved prompt ready.";
+    case "stopped":
+      return "Stopped.";
+    case "not_allowed":
+      return "Nothing was sent.";
+    default:
+      return ""; // the error panel is an alert of its own
+  }
+}
 
 export function EnhancePage() {
   const view = useAppView();
   const navigate = useNavigate();
   const provider = useProviderStatus();
   const lines = useStore(requestLineStore);
+  const { text, scope, versions, shown, run } = useStore(enhanceStore);
   const ids = useId();
-  const [text, setText] = useState("");
-  const [scope, setScope] = useState<string[] | null>(null);
-  const [state, setState] = useState<State>({ kind: "idle" });
+  const cardRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const outcomeRef = useRef<HTMLDivElement>(null);
+  // What ended before the page was opened is old news: not announced again.
+  const [atOpen] = useState(run);
+
+  const working = run.kind === "working";
+  const wasWorking = useRef(working);
+  // The request ended: bring the new version (or what happened) to the user, unless they are
+  // writing in the box above or using something outside the page (the menu, a dialog).
+  useEffect(() => {
+    const ended = wasWorking.current && !working;
+    wasWorking.current = working;
+    if (!ended) return;
+    const at = document.activeElement;
+    const lost = !at || at === document.body;
+    const inCard = cardRef.current?.contains(at) ?? false;
+    const onButton = at instanceof HTMLButtonElement && at.closest("main") !== null;
+    if (run.kind === "done" && (lost || inCard || onButton)) {
+      headingRef.current?.scrollIntoView({ block: "start" });
+      headingRef.current?.focus({ preventScroll: true });
+    } else if (lost) {
+      outcomeRef.current?.focus();
+    }
+  }, [run, working]);
 
   if (provider.data && !provider.data.provider) {
     return (
@@ -48,57 +81,19 @@ export function EnhancePage() {
     );
   }
 
-  const providerName = provider.data?.provider_name ?? "your AI provider";
-
-  const improve = async () => {
-    if (!text.trim()) return;
-    const id = newRequestId();
-    setState({ kind: "working", id });
-    try {
-      const result = await unwrap(commands.enhancePrompt(text, scope, id));
-      setState((s) => (s.kind === "working" && s.id === id ? { kind: "done", result } : s));
-    } catch (e) {
-      const err = asUiError(e);
-      setState((s) =>
-        s.kind === "working" && s.id === id
-          ? err.details.startsWith("Cancelled")
-            ? { kind: "stopped" }
-            : { kind: "error", error: err }
-          : s,
-      );
-    } finally {
-      setRequestLine(id, null);
-    }
-  };
-  /** The consent dialog ("Send your prompt to {provider}?") opens first when not allowed yet. */
-  const onImprove = async () => {
-    let rows: ConsentRow[] | undefined;
-    try {
-      rows = await queryClient.fetchQuery({ queryKey: CONSENTS_KEY, queryFn: () => unwrap(commands.getConsents()) });
-    } catch {
-      rows = undefined;
-    }
-    if (rows && !(rows.find((r) => r.purpose === "enhance")?.allowed ?? false)) {
-      askConsent({ purpose: "enhance", onDone: () => void improve() });
-      return;
-    }
-    void improve();
-  };
-  const stop = () => {
-    if (state.kind !== "working") return;
-    const id = state.id;
-    setState({ kind: "stopped" });
-    unwrap(commands.cancelRequest(id)).catch(() => undefined);
-  };
-
-  const working = state.kind === "working";
-  const line = working ? (lines[state.id] ?? "Improving your prompt…") : "";
+  const line = working ? (lines[run.id] ?? "Improving your prompt…") : "";
+  const version = versions[shown];
+  const updating = "job" in run && run.job.kind === "update" && version !== undefined;
+  const improve = () => void startEnhance({ kind: "improve", prompt: text, scope });
+  const status = (
+    <RunStatus run={run} line={line} providerName={provider.data?.provider_name ?? "Your AI provider"} outcomeRef={outcomeRef} />
+  );
 
   return (
     <div className="space-y-4">
       <h1 className="text-lg font-semibold">Prompt Enhancer</h1>
       <p className="text-sm text-muted-foreground">
-        Write what you want to ask. Selene Retrieval adds useful context from your folders and improves the wording.
+        Write roughly what you want an AI to do. Selene Retrieval looks through your folders and writes a complete prompt from it.
       </p>
       <Card className="space-y-3">
         <div className="flex items-baseline justify-between gap-3">
@@ -114,93 +109,46 @@ export function EnhancePage() {
           value={text}
           rows={6}
           aria-describedby={`${ids}-c`}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => setRoughPrompt(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && e.ctrlKey && text.trim() && !working) {
+            if (e.key === "Enter" && (e.ctrlKey || (isMac && e.metaKey)) && text.trim() && !working) {
               e.preventDefault();
-              void onImprove();
+              improve();
             }
           }}
           className="field-sizing-content max-h-[24rem] min-h-[9rem] w-full resize-y rounded-md border border-control-off bg-background p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background"
         />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-2">
-            <Button disabled={!text.trim()} busy={working} onClick={() => void onImprove()}>
+            <Button disabled={!text.trim() || working} busy={working && !updating} onClick={improve}>
               <Sparkles /> Improve prompt
             </Button>
-            <Button
-              variant="ghost"
-              onClick={() => {
-                setText("");
-                if (!working) setState({ kind: "idle" });
-              }}
-            >
+            <Button variant="ghost" onClick={clearRoughPrompt}>
               Clear
             </Button>
           </div>
-          <span className="flex items-center gap-2 text-sm text-muted-foreground">
+          <span className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             Use context from:
             <ScopeMenu folders={view?.folders ?? []} value={scope} onChange={setScope} label="Use context from" />
           </span>
         </div>
       </Card>
 
-      {/* Page 28: phase lines and the outcome are announced once (polite); the improved prompt
-          itself is read where it is, never pushed through a live region. */}
       <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-        {working ? line : state.kind === "done" ? "Improved prompt ready." : state.kind === "stopped" ? "Stopped." : ""}
+        {run === atOpen && !working ? "" : spoken(run, line)}
       </p>
-      {working && (
-        <Card className="space-y-2" aria-busy="true">
-          <p className="text-sm">{line}</p>
-          <Progress value={null} label="Prompt Enhancer" valueText={line} />
-          <Button size="sm" variant="ghost" onClick={stop}>
-            <Square /> Stop
-          </Button>
-        </Card>
-      )}
-      {state.kind === "stopped" && (
-        <Card className="space-y-2">
-          <p className="text-sm">Stopped.</p>
-        </Card>
-      )}
-      {state.kind === "error" && <ErrorPanel error={state.error} onRetry={() => void improve()} />}
-      {state.kind === "done" && (
-        <Card className="space-y-3" role="region" aria-labelledby={`${ids}-done`}>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <CardTitle id={`${ids}-done`}>Improved prompt</CardTitle>
-            <Button size="sm" variant="outline" onClick={() => void copyText(state.result.prompt, "Prompt copied.")}>
-              <ClipboardCopy /> Copy
-            </Button>
-          </div>
-          <div
-            tabIndex={0}
-            role="region"
-            aria-label="Improved prompt"
-            data-surface
-            className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          >
-            {state.result.prompt}
-          </div>
-          {state.result.files.length > 0 && (
-            <details className="text-sm">
-              <summary className="cursor-pointer select-none rounded-sm text-muted-foreground">
-                Used context from {thousands(state.result.files.length)} file{state.result.files.length === 1 ? "" : "s"}
-              </summary>
-              <ul className="mt-1 list-disc space-y-0.5 pl-5">
-                {state.result.files.map((f, i) => (
-                  <li key={`${f}-${i}`}>{f}</li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {state.result.fallback && (
-            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Info className="size-3.5 shrink-0" aria-hidden />
-              Improved without AI this time ({state.result.provider_name ?? providerName} didn't respond).
-            </p>
-          )}
-        </Card>
+      {!updating && run.kind !== "idle" && run.kind !== "done" && <Card>{status}</Card>}
+      {version && (
+        <ResultCard
+          key={shown}
+          version={version}
+          shown={shown}
+          total={versions.length}
+          working={working}
+          status={updating ? status : null}
+          cardRef={cardRef}
+          headingRef={headingRef}
+        />
       )}
     </div>
   );

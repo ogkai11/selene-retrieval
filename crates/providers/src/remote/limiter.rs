@@ -24,6 +24,11 @@ struct State {
     cool_until: Option<Instant>,
 }
 
+/// The longest pause somebody who is waiting for an answer sits out without being told.
+pub const SOMEBODY_WAITS: Duration = Duration::from_secs(20);
+/// Indexing in the background waits as long as the provider asks for.
+pub const BACKGROUND: Duration = Duration::MAX;
+
 #[derive(Debug)]
 pub struct Limiter {
     interval: Option<Duration>,
@@ -44,14 +49,21 @@ impl Limiter {
         }
     }
 
-    /// Waits for this call's slot. `Cancelled` if `cancel` fires while waiting.
-    pub async fn acquire(&self, cancel: &CancellationToken) -> Result<()> {
+    /// Waits for this call's slot. `Cancelled` if `cancel` fires while waiting. A cool-down longer
+    /// than `patience` is `RateLimited` at once, with the time left: nobody should look at a
+    /// spinner for minutes when the answer is "your limit is used up until then".
+    pub async fn acquire(&self, patience: Duration, cancel: &CancellationToken) -> Result<()> {
         let wait_until = {
             let mut s = self.state.lock().await;
             let now = Instant::now();
             let mut at = now;
             if let Some(c) = s.cool_until {
                 if c > now {
+                    let left = c - now;
+                    if left > patience {
+                        let secs = u32::try_from(left.as_secs()).unwrap_or(u32::MAX);
+                        return Err(Error::new(ErrorCode::RateLimited).with_retry_after(secs));
+                    }
                     at = c;
                 } else {
                     s.cool_until = None;
@@ -89,24 +101,54 @@ mod tests {
         let l = Limiter::new(Some(60)); // one per second
         let c = CancellationToken::new();
         let t0 = Instant::now();
-        assert!(l.acquire(&c).await.is_ok());
-        assert!(l.acquire(&c).await.is_ok());
+        assert!(l.acquire(SOMEBODY_WAITS, &c).await.is_ok());
+        assert!(l.acquire(SOMEBODY_WAITS, &c).await.is_ok());
         assert!(Instant::now() - t0 >= Duration::from_secs(1));
 
         let free = Limiter::new(None);
         free.cool_down(Duration::from_secs(5)).await;
         let t1 = Instant::now();
-        assert!(free.acquire(&c).await.is_ok());
+        assert!(free.acquire(SOMEBODY_WAITS, &c).await.is_ok());
         assert!(Instant::now() - t1 >= Duration::from_secs(5));
     }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_is_cancellable() {
         let l = Limiter::new(None);
-        l.cool_down(Duration::from_secs(600)).await;
+        l.cool_down(Duration::from_secs(10)).await;
         let c = CancellationToken::new();
         c.cancel();
-        let e = l.acquire(&c).await.err().map(|e| e.code);
+        let e = l.acquire(SOMEBODY_WAITS, &c).await.err().map(|e| e.code);
         assert_eq!(e, Some(ErrorCode::Cancelled));
+    }
+
+    /// A used-up plan is said at once, with the time left; it isn't waited out in silence.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_cool_down_is_reported_not_waited_out() {
+        let l = Limiter::new(None);
+        l.cool_down(Duration::from_secs(600)).await;
+        let c = CancellationToken::new();
+        let t0 = Instant::now();
+        let e = l.acquire(SOMEBODY_WAITS, &c).await.err();
+        assert_eq!(Instant::now(), t0);
+        let e = e.map(|e| (e.code, e.retry_after));
+        assert_eq!(
+            e,
+            Some((ErrorCode::RateLimited, Some(Duration::from_secs(600))))
+        );
+        tokio::time::sleep(Duration::from_secs(590)).await;
+        let last = l.acquire(SOMEBODY_WAITS, &c).await;
+        assert!(last.is_ok(), "the last seconds are waited");
+        assert!(Instant::now() - t0 >= Duration::from_secs(600));
+    }
+
+    /// A big folder at a provider with an hourly limit: refusing each file would use up its tries.
+    #[tokio::test(start_paused = true)]
+    async fn indexing_waits_as_long_as_it_takes() {
+        let l = Limiter::new(None);
+        l.cool_down(Duration::from_secs(3600)).await;
+        let t0 = Instant::now();
+        let r = l.acquire(BACKGROUND, &CancellationToken::new()).await;
+        assert!(r.is_ok() && Instant::now() - t0 >= Duration::from_secs(3600));
     }
 }

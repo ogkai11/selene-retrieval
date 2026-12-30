@@ -177,6 +177,39 @@ pub struct SourceView {
     pub line_end: u32,
 }
 
+/// Something that was looked for and not found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct MissingView {
+    pub what: String,
+    /// Names and places it was looked for under; may be empty.
+    pub looked_for: String,
+}
+
+/// What a survey looked at (Amendment 19). Counted by the service, never claimed by the model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CoverageView {
+    pub files_in_scope: u32,
+    pub files_considered: u32,
+    pub files_read: u32,
+    #[serde(default)]
+    pub files_read_in_part: u32,
+    pub facts: u32,
+    /// Files or passages that may matter and were not read.
+    pub not_read: Vec<String>,
+    /// Unread locations whose relevance the file list review could not establish.
+    #[serde(default)]
+    pub unassessed: Vec<String>,
+}
+
+fn list_of<T: serde::de::DeserializeOwned>(v: &Value, key: &str) -> Vec<T> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|x| serde_json::from_value(x.clone()).ok())
+        .collect()
+}
+
 /// Page 27. `text` is plain text with `[n]` markers that point at `sources[].n`; markers that
 /// don't match a cited source are left as text by the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -186,8 +219,14 @@ pub struct AnswerView {
     pub sources: Vec<SourceView>,
     pub provider_name: Option<String>,
     pub model: Option<String>,
-    /// Extra search rounds used (deeper answers).
+    /// Times a deeper answer went back to the files.
     pub rounds: u32,
+    /// What the answer could not find in the folders.
+    pub missing: Vec<MissingView>,
+    /// What the search index can't see right now (plain sentences).
+    pub notes: Vec<String>,
+    /// Deeper answers only.
+    pub coverage: Option<CoverageView>,
     /// Nothing matched: no provider call was made (page 27 no-match line).
     pub no_good_match: bool,
     pub no_folders: bool,
@@ -263,6 +302,11 @@ pub fn answer_view(v: &Value) -> AnswerView {
             .and_then(Value::as_u64)
             .and_then(|r| u32::try_from(r).ok())
             .unwrap_or(0),
+        missing: list_of(v, "missing"),
+        notes: list_of(v, "notes"),
+        coverage: v
+            .get("coverage")
+            .and_then(|c| serde_json::from_value(c.clone()).ok()),
         no_good_match: flag("no_good_match"),
         no_folders: flag("no_folders"),
     }
@@ -307,18 +351,53 @@ pub async fn cancel_request<R: Rpc>(rpc: &R, request_id: &str) -> Result<bool, U
     Ok(v.get("cancelled").and_then(Value::as_bool).unwrap_or(false))
 }
 
-/// Page 28 result.
+/// A question to the user whose answer changes the prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct QuestionView {
+    pub question: String,
+    /// What changes with the answer.
+    pub why: String,
+    /// 0 to 4 short answers; the user may always write their own.
+    pub options: Vec<String>,
+    /// Index of the option the prompt already assumes.
+    pub recommended: u32,
+}
+
+/// A checked place in the user's files behind the prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PlaceView {
+    /// Absolute path ([Show in folder]).
+    pub path: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub folder_name: String,
+    pub line_start: u32,
+    pub line_end: u32,
+    /// What is there, in one sentence.
+    pub text: String,
+    pub essential: bool,
+}
+
+/// Page 28 result. Every text is plain text; the prompt is Markdown shown as it is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct EnhanceView {
-    /// The improved prompt (plain text).
     pub prompt: String,
-    /// The prompt changed.
-    pub enhanced: bool,
-    /// The heuristic fallback wrote it: "Improved without AI this time ({provider} didn't respond)."
-    pub fallback: bool,
+    /// Goes back with [`refine`]; the service keeps it for two hours.
+    pub thread: String,
+    pub questions: Vec<QuestionView>,
+    pub missing: Vec<MissingView>,
+    pub places: Vec<PlaceView>,
+    pub coverage: CoverageView,
+    /// What the search index can't see right now, or what the result had to do without.
+    pub notes: Vec<String>,
     pub provider_name: Option<String>,
-    /// File names of the context used ("Used context from {n} files").
-    pub files: Vec<String>,
+}
+
+/// The user's answer to one question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ReplyInput {
+    pub question: String,
+    pub answer: String,
 }
 
 pub fn enhance_view(v: &Value) -> EnhanceView {
@@ -328,24 +407,35 @@ pub fn enhance_view(v: &Value) -> EnhanceView {
             .map(str::to_owned)
             .filter(|x| !x.is_empty())
     };
+    let place = |p: &Value| {
+        let mut p = p.clone();
+        let name = file_name(p.get("rel_path")?.as_str()?);
+        p.as_object_mut()?.insert("file_name".into(), json!(name));
+        serde_json::from_value::<PlaceView>(p).ok()
+    };
+    let places = v
+        .get("places")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(place)
+        .collect();
     EnhanceView {
         prompt: s("prompt").unwrap_or_default(),
-        enhanced: v.get("enhanced").and_then(Value::as_bool).unwrap_or(false),
-        fallback: v.get("fallback").and_then(Value::as_bool).unwrap_or(false),
+        thread: s("thread").unwrap_or_default(),
+        questions: list_of(v, "questions"),
+        missing: list_of(v, "missing"),
+        places,
+        coverage: v
+            .get("coverage")
+            .and_then(|c| serde_json::from_value(c.clone()).ok())
+            .unwrap_or_default(),
+        notes: list_of(v, "notes"),
         provider_name: s("provider").map(|p| crate::providers::display_name(&p)),
-        files: v
-            .get("files")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(file_name)
-            .collect(),
     }
 }
 
-/// [Improve prompt]: only the prompt and the scope are sent (OQ-43; memories and history are for
-/// MCP callers).
+/// [Improve prompt]: only the prompt and the scope go to the service.
 pub async fn enhance<R: Rpc>(
     rpc: &R,
     prompt: &str,
@@ -364,6 +454,41 @@ pub async fn enhance<R: Rpc>(
         .call(
             method::ENHANCE_PROMPT,
             json!({ "prompt": prompt, "folder_ids": folder_ids, "request_id": request_id }),
+        )
+        .await
+        .map_err(UiError::from)?;
+    Ok(enhance_view(&v))
+}
+
+/// [Update prompt]: the next version from the user's answers, a note and / or their own edits of
+/// the prompt, on top of everything the service already found.
+pub async fn refine<R: Rpc>(
+    rpc: &R,
+    thread: &str,
+    replies: Vec<ReplyInput>,
+    note: Option<String>,
+    edited: Option<String>,
+    request_id: &str,
+) -> Result<EnhanceView, UiError> {
+    if !valid_request_id(request_id) {
+        return Err(bad_request_id());
+    }
+    let replies: Vec<ReplyInput> = replies
+        .into_iter()
+        .filter(|r| !r.answer.trim().is_empty())
+        .collect();
+    let some = |t: Option<String>| t.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    let (note, edited) = (some(note), some(edited));
+    if replies.is_empty() && note.is_none() {
+        return Err(UiError::from(
+            Error::new(ErrorCode::InvalidInput).with_detail("nothing to change"),
+        ));
+    }
+    let v = rpc
+        .call(
+            method::ENHANCE_PROMPT,
+            json!({ "prompt": "", "thread": thread, "replies": replies, "note": note,
+                    "edited": edited, "request_id": request_id }),
         )
         .await
         .map_err(UiError::from)?;
@@ -494,22 +619,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enhance_sends_only_prompt_and_scope() {
+    async fn enhance_sends_only_prompt_and_scope_and_a_reply_goes_on() {
         let rpc = FakeRpc::default();
-        rpc.reply(Ok(
-            json!({"enhanced": true, "prompt": "Better", "original": "b",
-            "used_llm": false, "fallback": true, "input_type": "question",
-            "files": ["C:\\D\\a.md", "sub/b.txt"], "chunks_retrieved": 2, "provider": "p"}),
-        ));
+        let reply = json!({"prompt": "Better", "thread": "01M9FSXQYYWBQTC7XNXXHW3G61",
+            "questions": [{"question": "Warn or refuse?", "why": "It changes the text.",
+                "options": ["Warn", "Refuse"], "recommended": 0}],
+            "missing": [{"what": "a banner helper", "looked_for": "banner"}],
+            "places": [{"path": "/w/src/a.rs", "rel_path": "src/a.rs", "folder_name": "w",
+                "line_start": 3, "line_end": 9, "text": "Paused is checked here.", "essential": true}],
+            "coverage": {"files_in_scope": 503, "files_considered": 503, "files_read": 41,
+                "files_read_in_part": 1, "not_read": ["b.rs"], "unassessed": ["b.rs"],
+                "searches": 9, "rounds": 1, "facts": 77,
+                "facts_refused": 2, "index_notes": []},
+            "notes": ["w is paused"], "spent": {"calls": 9}, "provider": "p", "model": null});
+        rpc.reply(Ok(reply.clone()));
         let e = enhance(&rpc, "rough prompt", Some(vec!["F".into()]), "r1")
             .await
             .unwrap();
-        assert!(e.fallback);
-        assert_eq!(e.files, ["a.md", "b.txt"]);
-        let p = &rpc.calls()[0].1;
+        assert_eq!(e.places[0].file_name, "a.rs");
+        assert_eq!(e.coverage.files_read_in_part, 1);
+        assert_eq!(e.coverage.unassessed, ["b.rs"]);
+        assert_eq!((e.coverage.files_considered, e.coverage.facts), (503, 77));
         assert_eq!(
-            p,
-            &json!({"prompt": "rough prompt", "folder_ids": ["F"], "request_id": "r1"})
+            (e.questions[0].options.len(), e.missing.len(), e.notes.len()),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            rpc.calls()[0].1,
+            json!({"prompt": "rough prompt", "folder_ids": ["F"], "request_id": "r1"})
+        );
+        rpc.reply(Ok(reply));
+        let answers = vec![
+            ReplyInput {
+                question: "Warn or refuse?".into(),
+                answer: "Warn".into(),
+            },
+            ReplyInput {
+                question: "Other?".into(),
+                answer: "  ".into(),
+            },
+        ];
+        refine(
+            &rpc,
+            &e.thread,
+            answers,
+            Some(" shorter ".into()),
+            Some("Mine".into()),
+            "r2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rpc.calls()[1].1,
+            json!({"prompt": "", "thread": e.thread, "note": "shorter", "edited": "Mine", "request_id": "r2",
+                "replies": [{"question": "Warn or refuse?", "answer": "Warn"}]})
+        );
+        assert!(
+            refine(&rpc, &e.thread, vec![], Some("  ".into()), None, "r3")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rpc.calls().len(),
+            2,
+            "nothing to change never reaches the service"
         );
     }
 }

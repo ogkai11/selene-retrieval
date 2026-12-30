@@ -54,7 +54,9 @@ Other scripts in `scripts/`:
 - `lane_shape_analysis.py`: compares an eval report with the exact-match lane on and off, by query shape.
 - `reference_dense.py`: a textbook BGE dense-search engine, to sanity-check the harness.
 
-`enhance/build_fixtures.mjs` runs Selene's own prompt enhancer on fixed inputs and writes `enhance/fixtures.json`. The prompt-enhancer tests in `crates/core` check that Selene Retrieval sends the same request text.
+## Coverage (`coverage/`)
+
+How much of what a rough prompt needs is found: the places in the files, and the things that don't exist. It compares Selene Retrieval's Prompt Enhancer and thorough answers with one AI agent and with an agent that uses five subagents, judged blind by two other models. Method, tasks and results are in [coverage/README.md](coverage/README.md).
 
 ## Data licenses
 

@@ -47,8 +47,8 @@ pub use embed::{
 };
 pub use events::{EpReason, EventSink, MemorySink, NoopSink, ProviderEvent};
 pub use llm::{
-    Caps, ChatMessage, ChatRequest, ChatResponse, ChatStream, LlmProvider, ModelInfo, Reranker,
-    Role,
+    Caps, ChatMessage, ChatRequest, ChatResponse, ChatStream, Effort, LlmProvider, ModelInfo,
+    Reranker, Role,
 };
 #[cfg(feature = "local")]
 pub use local::{LoadReport, LocalEmbedder, LocalOptions};

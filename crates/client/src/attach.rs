@@ -7,8 +7,10 @@
 //!    `IsProcessInJob`, else the per-user scheduled task). It exits as soon as the daemon is
 //!    started, so the daemon's parent is dead and `taskkill /T` on the client tree can't reach it.
 //! 4. Poll the pipe with backoff (5 ms → 200 ms) for at most `timeout` (10 s). If the pipe is still
-//!    absent 3 s after a launch, launch again (host.lock + `FIRST_PIPE_INSTANCE` make a duplicate
-//!    daemon exit at once, so this is always safe).
+//!    absent 5 s after a launch, launch again. **Never while some process holds `host.lock`**
+//!    ([`host_lock_held`]; this also covers the first launch): that daemon is starting or
+//!    draining, a second one could only exit again. The client then waits for its pipe, or for the
+//!    lock to become free, for at most [`HOST_BUSY_ROUNDS`] × `timeout`.
 //! 5. Handshake. `Unavailable{restarting|draining}` (an old daemon draining for us) loops back to
 //!    step 1 until the new daemon answers.
 //!
@@ -29,15 +31,19 @@ use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
-use crate::naming::{self, SPAWN_LOCK};
+use crate::naming::{self, HOST_LOCK, SPAWN_LOCK};
 use crate::sys::{self, Stream};
 #[cfg(windows)]
 use crate::win::{self, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, OwnedProcess};
 
 /// How long a client waits for the daemon's pipe after launching it.
 pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Relaunch if the pipe hasn't appeared this long after a launch.
-const RELAUNCH_AFTER: Duration = Duration::from_secs(3);
+/// Relaunch if the pipe hasn't appeared and nobody holds `host.lock` this long after a launch. The
+/// daemon takes the lock first thing, so this only has to cover the process start itself (a virus
+/// scanner reading a large, new exe).
+const RELAUNCH_AFTER: Duration = Duration::from_secs(5);
+/// How many `timeout`s to wait for a pipe while a daemon that has none holds `host.lock`.
+const HOST_BUSY_ROUNDS: u32 = 3;
 /// At most this many launcher runs per attach.
 const MAX_LAUNCHES: u32 = 3;
 /// How long the launcher may take (task self-registration measured 1.26 s).
@@ -263,6 +269,13 @@ fn launcher_path(opts: &AttachOptions) -> Result<PathBuf, Error> {
     naming::sibling_exe(&naming::exe_file_name("sr-launch"))
 }
 
+/// Whether a daemon owns `data_dir` right now, with or without a pipe. Takes the lock for a moment
+/// to find out; `HostLock::acquire` in the daemon retries so it never mistakes this for a daemon.
+fn host_lock_held(data_dir: &std::path::Path) -> bool {
+    let path = data_dir.join(HOST_LOCK);
+    path.exists() && matches!(sys::lock_file(&path, false), Ok(None))
+}
+
 /// Steps 1–4: an open pipe instance (not yet handshaken).
 async fn open_or_launch(
     opts: &AttachOptions,
@@ -284,7 +297,8 @@ async fn open_or_launch(
     }
     // 2. Serialise spawners. Poll the lock so the pipe appearing meanwhile wins at once.
     let lock_path = data_dir.join(SPAWN_LOCK);
-    let lock_deadline = Instant::now() + opts.timeout + LAUNCHER_TIMEOUT;
+    // The holder may first wait for a daemon that is still draining.
+    let lock_deadline = Instant::now() + opts.timeout * HOST_BUSY_ROUNDS + LAUNCHER_TIMEOUT;
     let mut b = Backoff::new();
     let lock = loop {
         match probe(name).await? {
@@ -322,13 +336,17 @@ async fn open_or_launch(
     let launcher = launcher_path(opts)?;
     let mut launches = 0u32;
     let mut last_exit = 0u32;
-    let mut last_launch = Instant::now();
+    let waiting_since = Instant::now();
+    let mut last_launch = waiting_since;
     // The pipe-poll budget starts when a launcher run *exits* (the task path can take seconds).
     let mut deadline = Instant::now() + opts.timeout;
+    let busy_deadline = Instant::now() + opts.timeout * HOST_BUSY_ROUNDS;
     let mut launch_err: Option<Error> = None;
     let mut b = Backoff::new();
     loop {
-        if launches == 0 || (last_launch.elapsed() >= RELAUNCH_AFTER && launches < MAX_LAUNCHES) {
+        let due =
+            launches == 0 || (last_launch.elapsed() >= RELAUNCH_AFTER && launches < MAX_LAUNCHES);
+        if due && !host_lock_held(data_dir) {
             launches += 1;
             let r = run_launcher(&launcher, data_dir).await;
             // Count from the launcher's exit: the task path alone can take seconds under load.
@@ -375,11 +393,12 @@ async fn open_or_launch(
             }
             Probe::Absent => {}
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline && (now >= busy_deadline || !host_lock_held(data_dir)) {
             return Err(launch_err.unwrap_or_else(|| {
                 unavailable(format!(
                     "the service did not open its pipe within {} s",
-                    opts.timeout.as_secs()
+                    now.duration_since(waiting_since).as_secs()
                 ))
             }));
         }

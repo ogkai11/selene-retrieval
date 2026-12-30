@@ -30,6 +30,7 @@ function purposeRows(st: ProviderStatus): { purpose: ConsentPurpose; label: stri
   const rows: { purpose: ConsentPurpose; label: string; strong?: boolean }[] = [
     { purpose: "answer", label: "Questions and matching file text (for answers)" },
     { purpose: "enhance", label: "Your prompt (for better prompts)" },
+    { purpose: "survey", label: "File names and the files that matter (for complete answers and prompts)" },
   ];
   if (st.remote_rerank) rows.push({ purpose: "rerank", label: "Search results (for re-ranking)" });
   if (st.remote_embeddings) {
@@ -55,6 +56,10 @@ function purposeHelp(purpose: ConsentPurpose, allowed: boolean, provider: string
       return allowed
         ? `Sent to ${provider} when you improve a prompt in Selene Retrieval.`
         : "Not allowed yet. You'll be asked the first time it's needed.";
+    case "survey":
+      return allowed
+        ? `Sent to ${provider} for prompts and deeper answers. Private files such as .env are never sent.`
+        : "Not allowed. Prompts and deeper answers use only short matching parts.";
   }
 }
 

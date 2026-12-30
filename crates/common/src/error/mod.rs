@@ -158,6 +158,9 @@ pub enum Purpose {
     Iterate,
     ValidateKey,
     ListModels,
+    /// Amendment 19: the names and headings of every file in scope, and the whole text of the
+    /// files that look important (thorough answers and prompts). Never covered by another consent.
+    Survey,
 }
 
 impl Purpose {
@@ -171,6 +174,7 @@ impl Purpose {
         Purpose::Iterate,
         Purpose::ValidateKey,
         Purpose::ListModels,
+        Purpose::Survey,
     ];
 
     /// Stable snake_case name: the serde form and the `egress_consent.purpose` /
@@ -185,6 +189,7 @@ impl Purpose {
             Purpose::Iterate => "iterate",
             Purpose::ValidateKey => "validate_key",
             Purpose::ListModels => "list_models",
+            Purpose::Survey => "survey",
         }
     }
 
@@ -198,6 +203,7 @@ impl Purpose {
             Purpose::Enhance => "your prompt",
             Purpose::ValidateKey => "your key for checking",
             Purpose::ListModels => "a model list request",
+            Purpose::Survey => "your file list and the files that matter",
         }
     }
 }

@@ -179,6 +179,8 @@ pub(crate) fn classify(kind: CliKind, text: &str) -> Error {
         ErrorCode::ProviderQuota
     } else if any(&[
         "usage limit",
+        "5-hour limit",
+        "weekly limit",
         "rate limit",
         "rate_limit",
         "too many requests",
@@ -252,6 +254,11 @@ mod tests {
             ErrorCode::ProviderAuth
         );
         assert_eq!(c("OAuth token has expired"), ErrorCode::ProviderAuth);
+        assert_eq!(
+            c("You've hit your 5-hour limit · resets 3pm (Europe/Istanbul)"),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(c("You've hit your weekly limit"), ErrorCode::RateLimited);
         assert_eq!(
             c("Claude AI usage limit reached|4102444800"),
             ErrorCode::RateLimited

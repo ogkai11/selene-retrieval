@@ -104,7 +104,7 @@ function polyfill(w) {
 }
 
 /**
- * Mounts the app. `handlers` override fixture answers (`cmd → value | (args) => value`; a
+ * Mounts the app. `handlers` override fixture answers (`cmd → value | (args) => value or promise`; a
  * `{ __error: UiError }` value rejects like a Rust `Err`). Returns helpers to drive it.
  */
 export async function mount({ view = appView(), handlers = {} } = {}) {
@@ -150,7 +150,7 @@ export async function mount({ view = appView(), handlers = {} } = {}) {
       }
       if (cmd.startsWith("plugin:event|")) return null;
       const a = answers[cmd];
-      const v = typeof a === "function" ? a(args) : a;
+      const v = await (typeof a === "function" ? a(args) : a);
       if (v && typeof v === "object" && "__error" in v) throw v.__error;
       return v === undefined ? null : structuredClone(v);
     },

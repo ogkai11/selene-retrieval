@@ -51,6 +51,14 @@ const SENTINEL_FILL: &str = "~";
 /// Table config key: rows in the table when the ANN index was last trained.
 const CFG_ANN_TRAINED_ROWS: &str = "sr.ann_trained_rows";
 const VECTOR_INDEX_NAME: &str = "vector_idx";
+/// Budget of Lance's index cache (IVF partitions, scalar index pages), shared by every table of
+/// a store. Lance's default is 6 GiB, and nothing evicts below the budget, so an idle daemon would
+/// keep all of it. A partition of 16 384 rows takes about 12 MB at 384 dims and 22 MB at 1024, so
+/// 1 GiB holds every partition of about 1.4 M or 750 k chunks: searches of usual indexes never
+/// reload one, larger indexes reload cold partitions from the OS file cache.
+const INDEX_CACHE_BYTES: usize = 1 << 30;
+/// Budget of Lance's file metadata cache (Lance's default: 1 GiB).
+const METADATA_CACHE_BYTES: usize = 256 << 20;
 /// Text-hash / chunk-id lookups are batched (≤ 500 literals per filter, §0.A M2).
 const LOOKUP_BATCH: usize = 500;
 
@@ -228,7 +236,16 @@ impl VectorStore {
             .to_str()
             .ok_or_else(|| internal("lance root not unicode"))?
             .to_string();
-        let conn = guard::lance("lance connect", lancedb::connect(&uri).execute()).await?;
+        let session = Arc::new(lancedb::Session::new(
+            INDEX_CACHE_BYTES,
+            METADATA_CACHE_BYTES,
+            Arc::default(),
+        ));
+        let conn = guard::lance(
+            "lance connect",
+            lancedb::connect(&uri).session(session).execute(),
+        )
+        .await?;
         Ok(Self { conn, root })
     }
 
@@ -247,6 +264,8 @@ impl VectorStore {
             return Err(internal(format!("bad vector dims {dims}")));
         }
         let names = self.table_names().await?;
+        let new_sentinel =
+            || Ok::<_, Error>(reader(sentinel_batch(&table_schema(dims)?, dims, 0)?));
         let table = if names.iter().any(|n| n == name) {
             let t = guard::lance("lance open_table", self.conn.open_table(name).execute()).await?;
             let schema = guard::lance("lance schema", t.schema()).await?;
@@ -258,17 +277,19 @@ impl VectorStore {
                     )),
                 );
             }
+            // Earlier versions wrote the sentinel after creating the table; a crash in between
+            // left a table without one. Nothing else is in it: start at 0, everything replays.
+            if guard::lance("lance count_rows", t.count_rows(None)).await? == 0 {
+                guard::lance("lance add sentinel", t.add(new_sentinel()?).execute()).await?;
+            }
             t
         } else {
-            let schema = table_schema(dims)?;
-            let t = guard::lance(
+            // One commit: a crash leaves a whole table or none.
+            guard::lance(
                 "lance create_table",
-                self.conn.create_empty_table(name, schema.clone()).execute(),
+                self.conn.create_table(name, new_sentinel()?).execute(),
             )
-            .await?;
-            let sentinel = sentinel_batch(&schema, dims, 0)?;
-            guard::lance("lance add sentinel", t.add(reader(sentinel)).execute()).await?;
-            t
+            .await?
         };
         Ok(VectorTable {
             table,
@@ -650,6 +671,49 @@ impl VectorTable {
         Ok(out)
     }
 
+    /// Score every chunk in scope against the survey's needs, including files
+    /// outside the global top hits. Stream batches once, without retaining the vectors.
+    pub async fn survey_scores(
+        &self,
+        scope: &Scope,
+        queries: &[Vec<f32>],
+    ) -> Result<HashMap<ChunkId, f32>> {
+        if queries.is_empty() || queries.iter().any(|v| v.len() != self.dims) {
+            return Err(internal("invalid survey query dimensions"));
+        }
+        let q = self
+            .table
+            .query()
+            .only_if(scope.filter().to_sql())
+            .select(Select::columns(&[COL_CHUNK_ID, COL_VECTOR]));
+        let what = "lance survey scores";
+        guard::unwind(what, async {
+            let mut batches = q.execute().await.map_err(|e| guard::store_error(what, e))?;
+            let mut scores = HashMap::new();
+            while let Some(b) = batches
+                .try_next()
+                .await
+                .map_err(|e| guard::store_error(what, e))?
+            {
+                let ids = str_col(&b, COL_CHUNK_ID)?;
+                let vectors = vec_col(&b)?;
+                for i in 0..b.num_rows() {
+                    if let (Ok(id), Some(v)) =
+                        (ids.value(i).parse::<ChunkId>(), row_vector(vectors, i))
+                    {
+                        let score = queries
+                            .iter()
+                            .map(|q| crate::query::fusion::cosine(&v, q))
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        scores.insert(id, score);
+                    }
+                }
+            }
+            Ok(scores)
+        })
+        .await
+    }
+
     /// Stored vectors by chunk id (MMR, verification).
     pub async fn vectors_by_chunk_id(&self, ids: &[ChunkId]) -> Result<HashMap<ChunkId, Vec<f32>>> {
         let mut out = HashMap::new();
@@ -976,7 +1040,12 @@ impl VectorTable {
 
     /// Physical purge (M9): compact (rewrites fragments without deleted rows), prune every old
     /// version so deleted vectors are gone from disk, then fold the compacted data into the
-    /// indexes. Safe because the daemon is the only process using the data dir (host.lock).
+    /// indexes.
+    ///
+    /// **Only with no write in flight on this table**: the prune also deletes files no version
+    /// references yet, and a commit in progress has written exactly such files. The daemon is the
+    /// only process using the data dir (host.lock); inside it, callers hold the `IndexWriter`'s
+    /// batch lock (the writer itself, or [`crate::index::IndexWriter::purge_compact_all`]).
     pub async fn compact_and_purge_old_versions(&self) -> Result<()> {
         guard::lance(
             "lance compact",
@@ -989,8 +1058,7 @@ impl VectorTable {
             }),
         )
         .await?;
-        self.prune_versions(lancedb::table::optimize::Duration::zero())
-            .await?;
+        self.prune_all_old_versions().await?;
         guard::lance(
             "lance optimize index",
             self.table
@@ -998,8 +1066,23 @@ impl VectorTable {
         )
         .await?;
         // the index optimisation made a new version; drop the pre-optimisation one too
-        self.prune_versions(lancedb::table::optimize::Duration::zero())
-            .await
+        self.prune_all_old_versions().await
+    }
+
+    /// Every version but the latest, and every unreferenced file however new (the purge's
+    /// guarantee that nothing of a removed folder stays on disk). See
+    /// [`Self::compact_and_purge_old_versions`] for when this is safe.
+    async fn prune_all_old_versions(&self) -> Result<()> {
+        guard::lance(
+            "lance prune",
+            self.table.optimize(OptimizeAction::Prune {
+                older_than: Some(lancedb::table::optimize::Duration::zero()),
+                delete_unverified: Some(true),
+                error_if_tagged_old_versions: Some(false),
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Merge the small fragments that bounded group commits leave behind (one per commit,
@@ -1017,7 +1100,12 @@ impl VectorTable {
         Ok(())
     }
 
-    /// Retention: delete versions older than `older_than` (nightly job keeps ≤ 1 h).
+    /// Retention: delete versions older than `older_than` (the hourly job keeps ≤ 1 h).
+    ///
+    /// Files no version references are left to Lance's own rule (deleted once they are 7 days
+    /// old): a batch commit in progress has written its data files but not yet the version that
+    /// references them, and deleting those left the table pointing at a missing file
+    /// (`delete_unverified` made the hourly retention race the writer).
     pub async fn prune_versions(
         &self,
         older_than: lancedb::table::optimize::Duration,
@@ -1026,7 +1114,7 @@ impl VectorTable {
             "lance prune",
             self.table.optimize(OptimizeAction::Prune {
                 older_than: Some(older_than),
-                delete_unverified: Some(true),
+                delete_unverified: Some(false),
                 error_if_tagged_old_versions: Some(false),
             }),
         )

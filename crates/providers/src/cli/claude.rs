@@ -28,14 +28,14 @@ use sr_common::error::{Error, ErrorCode};
 
 use super::status::AuthInfo;
 use super::{CliKind, classify};
+use crate::llm::Effort;
 
-/// Our system prompt: one line of plain words (it travels as a command-line argument, also
-/// through `cmd.exe` for the npm shim, so no quotes, `%`, `^`, `&`, `|`, `<`, `>` or newlines).
-pub const SYSTEM_PROMPT: &str = "You are the writing model inside Selene Retrieval, a document search app on this computer. You have no tools and no files: everything you need is in the input. Follow the instructions in the input and reply with the requested output only.";
+pub use super::prompt::SYSTEM_PROMPT;
 
-/// The chat command line (without the executable).
-pub fn chat_args(model: &str) -> Vec<String> {
-    [
+/// The chat command line (without the executable). `effort` adds `--effort` (Claude Code 2.1 and
+/// newer; [`super::CliLlm`] drops it again when an older one doesn't know the option).
+pub fn chat_args(model: &str, effort: Option<Effort>) -> Vec<String> {
+    let mut a: Vec<String> = [
         "-p",
         "--output-format",
         "stream-json",
@@ -55,7 +55,18 @@ pub fn chat_args(model: &str) -> Vec<String> {
     ]
     .iter()
     .map(|s| (*s).to_string())
-    .collect()
+    .collect();
+    if let Some(e) = effort {
+        a.push("--effort".into());
+        a.push(e.as_str().into());
+    }
+    a
+}
+
+/// The CLI refused `--effort` (an older Claude Code).
+pub fn effort_unknown(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    s.contains("unknown option") && s.contains("--effort")
 }
 
 fn valid_email(s: &str) -> bool {
@@ -134,6 +145,18 @@ fn tokens(v: &Value, k: &str) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
+/// Everything the model was sent. Claude Code caches prompts by itself, and `input_tokens` then
+/// counts only the few tokens outside the cache.
+fn input_tokens(v: &Value) -> Option<u32> {
+    let parts = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ];
+    tokens(v, parts[0])?;
+    Some(parts.iter().filter_map(|k| tokens(v, k)).sum())
+}
+
 /// The SDK's assistant `error` kinds.
 fn assistant_error(kind: &str, text: &str) -> Error {
     let code = match kind {
@@ -210,7 +233,7 @@ pub fn parse_line(line: &str) -> Event {
             }
             Event::Done {
                 text,
-                input_tokens: tokens(&v, "input_tokens"),
+                input_tokens: input_tokens(&v),
                 output_tokens: tokens(&v, "output_tokens"),
             }
         }
@@ -224,7 +247,12 @@ mod tests {
 
     #[test]
     fn chat_args_switch_everything_off() {
-        let a = chat_args("claude-sonnet-4-6");
+        let a = chat_args("claude-sonnet-4-6", None);
+        assert!(!a.iter().any(|x| x == "--effort"));
+        let low = chat_args("claude-sonnet-4-6", Some(Effort::Low));
+        assert_eq!(low[low.len() - 2..], ["--effort", "low"]);
+        assert!(effort_unknown("error: unknown option '--effort'"));
+        assert!(!effort_unknown("error: unknown option '--tools'"));
         let after = |flag: &str| {
             a.iter()
                 .position(|x| x == flag)
@@ -300,6 +328,16 @@ mod tests {
         assert!(matches!(
             parse_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello","usage":{"input_tokens":12,"output_tokens":3}}"#),
             Event::Done { text: Some(t), input_tokens: Some(12), output_tokens: Some(3) } if t == "Hello"
+        ));
+        // The cached part of the prompt was sent (and counts on the plan) too.
+        assert!(matches!(
+            parse_line(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"x","usage":{"input_tokens":2,"cache_creation_input_tokens":40000,"cache_read_input_tokens":300,"output_tokens":3}}"#
+            ),
+            Event::Done {
+                input_tokens: Some(40_302),
+                ..
+            }
         ));
         match parse_line(
             r#"{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Invalid API key · Please run /login"}]}}"#,

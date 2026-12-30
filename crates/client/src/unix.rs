@@ -30,6 +30,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::net::{UnixListener, UnixStream};
 
@@ -620,10 +621,11 @@ pub struct SocketListener {
 }
 
 impl SocketListener {
-    /// Binds `<socket folder>/<name>` with mode 0600 and verifies it. Call it only while holding
-    /// the host lock. An old socket file of ours is replaced when nobody answers on it; one that
-    /// answers fails with `AddrInUse` (the `FIRST_PIPE_INSTANCE` rule); anything that is not our
-    /// socket is refused and left alone.
+    /// Binds `<socket folder>/<name>` with mode 0600 and verifies it. The socket gets its mode
+    /// under a temporary name and is then renamed: a client that looks meanwhile sees no socket
+    /// or the finished one. Call it only while holding the host lock. An old socket file of ours
+    /// is replaced when nobody answers on it; one that answers fails with `AddrInUse` (the
+    /// `FIRST_PIPE_INSTANCE` rule); anything that is not our socket is refused and left alone.
     pub fn bind(name: &str) -> io::Result<Self> {
         let me = uid();
         let dir = socket_dir(true)?;
@@ -639,17 +641,26 @@ impl SocketListener {
                         "another service is serving this data folder",
                     ));
                 }
-                std::fs::remove_file(&path)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let listener = UnixListener::bind(&path)?;
+        // Shorter than the names of `naming::pipe_name`, so it fits wherever they do.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = socket_path(&dir, &format!("sr-{}-{n}.new", std::process::id()))?;
+        // Only a crashed process with our pid can have left one.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let listener = UnixListener::bind(&tmp)?;
         // The folder (0700) already keeps others out; the file mode is a second wall.
-        let checked = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .and_then(|()| verify_private_socket(&path, me))
-            .and_then(|()| std::fs::symlink_metadata(&path));
-        match checked {
+        let bound = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| verify_private_socket(&tmp, me))
+            .and_then(|()| std::fs::symlink_metadata(&tmp))
+            .and_then(|m| std::fs::rename(&tmp, &path).map(|()| m));
+        match bound {
             Ok(m) => Ok(Self {
                 listener,
                 path,
@@ -657,7 +668,7 @@ impl SocketListener {
             }),
             Err(e) => {
                 drop(listener);
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&tmp);
                 Err(e)
             }
         }
@@ -1025,6 +1036,35 @@ mod tests {
         drop(l);
         assert!(!path.exists(), "socket removed on drop");
         assert!(is_absent(&connect(&name).await.unwrap_err()));
+    }
+
+    /// A client that looks while a daemon starts sees no socket or a private one, never one with
+    /// group or other bits (it would refuse the daemon as not trusted).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_starting_socket_is_never_seen_open_to_others() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let name = format!("sr-unix-start-{}.sock", std::process::id());
+        let path = socket_path(&socket_dir(true).unwrap(), &name).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (path, done) = (path.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                while !done.load(Ordering::Relaxed) {
+                    match verify_private_socket(&path, uid()) {
+                        Ok(()) => seen += 1,
+                        Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}"),
+                    }
+                }
+                seen
+            })
+        };
+        for _ in 0..2000 {
+            drop(SocketListener::bind(&name).unwrap());
+        }
+        done.store(true, Ordering::Relaxed);
+        assert!(watcher.join().unwrap() > 0, "the watcher saw the socket");
     }
 
     #[test]

@@ -302,6 +302,111 @@ async fn t1_without_any_drain_is_replayed_at_restart() {
     e.drain().await;
 }
 
+/// Delete every data file of vector table `name` (what the hourly prune did to one file on a
+/// user's Mac): from then on every read and every commit of that table fails.
+fn damage_vector_table(data: &std::path::Path, name: &str) {
+    let dir = data
+        .join("lance")
+        .join(format!("{name}.lance"))
+        .join("data");
+    let mut n = 0;
+    for f in std::fs::read_dir(&dir).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+        n += 1;
+    }
+    assert!(n > 0, "no data files in {}", dir.display());
+}
+
+fn active_table(e: &sr_engine::EngineHandle) -> String {
+    e.registry().all()[0].vectors.name().to_string()
+}
+
+/// Vector rows of the active table and current chunks in the catalog.
+async fn vectors_and_chunks(e: &sr_engine::EngineHandle) -> (usize, usize) {
+    let rows = e.registry().all()[0].vectors.count(None).await.unwrap();
+    let chunks = e
+        .catalog()
+        .read(|c| {
+            c.query_row(
+                "SELECT count(*) FROM chunks c JOIN files f ON f.id = c.file_id AND c.file_version = f.version",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(sr_catalog::map_db_err)
+        })
+        .unwrap();
+    (rows, usize::try_from(chunks).unwrap())
+}
+
+fn repairing(e: &sr_engine::EngineHandle) -> bool {
+    e.notices()
+        .iter()
+        .any(|n| n.code == sr_common::error::ErrorCode::Corrupt)
+}
+
+/// A vector table that references a missing file used to stop indexing for good ("0 of N",
+/// removals stuck at "Removing…") and to fail every later start. It is replaced by a new table
+/// of the same model and every file is read into it again: while running, and at start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn damaged_vector_table_is_replaced_and_filled_again() {
+    let t = tmp();
+    let data = t.path().join("d");
+    let root = t.path().join("corpus");
+    corpus(&root);
+    let p = Profile::new("damaged");
+    let mut cfg = config(
+        &data,
+        ExtractSetup::Config(Box::new(worker_config(&data, &p))),
+    );
+    cfg.background = false;
+    let e = Engine::start(cfg.clone()).await.unwrap();
+    e.add_folder(&root.to_string_lossy(), None).await.unwrap();
+    e.run_pending_jobs().await.unwrap();
+    let (rows, chunks) = vectors_and_chunks(&e).await;
+    assert!(rows > 0 && rows == chunks, "{rows} rows, {chunks} chunks");
+
+    // 1. While running: the next drain replaces the table and applies old and new work.
+    let first = active_table(&e);
+    damage_vector_table(&data, &first);
+    write_files(&root, &[("later.md", "The pelican ledger balances.\n")]);
+    e.sync_folder(None).await.unwrap();
+    e.run_pending_jobs().await.unwrap();
+    assert_ne!(active_table(&e), first);
+    let (rows, chunks) = vectors_and_chunks(&e).await;
+    assert!(rows > 0 && rows == chunks, "{rows} rows, {chunks} chunks");
+    assert!(!repairing(&e), "the notice goes once everything is applied");
+    let f = e.list_folders().await.unwrap();
+    assert_eq!((f[0].status, f[0].files_indexed), (FolderStatus::Synced, 4));
+    for (q, file) in [("pelican", "later.md"), ("marmalade", "notes.txt")] {
+        let out = e.search(args(q)).await.unwrap();
+        assert_eq!(out.hits.first().map(|h| h.rel_path.as_str()), Some(file));
+    }
+
+    // 2. At start: the engine starts (it used to fail reading the watermark) and says why.
+    // Damaged while it is stopped (a running engine's shutdown drain would repair it first).
+    let second = active_table(&e);
+    e.drain().await;
+    drop(e);
+    damage_vector_table(&data, &second);
+    let e = Engine::start(cfg).await.unwrap();
+    assert!(repairing(&e), "Repairing search index");
+    assert_ne!(active_table(&e), second);
+    assert!(
+        !data.join("lance").join(format!("{second}.lance")).exists(),
+        "the damaged table is dropped"
+    );
+    e.drain_writer_now().await.unwrap();
+    let (rows, chunks) = vectors_and_chunks(&e).await;
+    assert!(rows > 0 && rows == chunks, "{rows} rows, {chunks} chunks");
+    assert!(!repairing(&e));
+    let out = e.search(args("zanzibar")).await.unwrap();
+    assert_eq!(
+        out.hits.first().map(|h| h.rel_path.as_str()),
+        Some("docs/guide.md")
+    );
+    e.drain().await;
+}
+
 /// File names of the purge corpus (catalog `files.rel_path`).
 const PURGE_NEEDLES: &[&[u8]] = &[b"docs/guide.md", b"notes.txt"];
 

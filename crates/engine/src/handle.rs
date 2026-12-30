@@ -134,6 +134,22 @@ fn blocking_err(e: tokio::task::JoinError) -> Error {
     Error::new(ErrorCode::Internal).with_source(e)
 }
 
+/// A folder's state in plain words, for the agent texts.
+pub fn folder_words(status: FolderStatus, files_indexed: u64, files_total: u64) -> String {
+    match status {
+        FolderStatus::Synced => "up to date".into(),
+        FolderStatus::SyncedWithErrors => "up to date (some files couldn't be read)".into(),
+        FolderStatus::Indexing | FolderStatus::Pending => {
+            format!("indexing {files_indexed} of {files_total} files")
+        }
+        FolderStatus::Scanning => "looking for changes".into(),
+        FolderStatus::Partial => "partly indexed (some folders couldn't be opened)".into(),
+        FolderStatus::Paused => "paused".into(),
+        FolderStatus::Unavailable => "not available (drive unplugged or folder moved)".into(),
+        FolderStatus::Error => "has a problem; open Selene Retrieval for details".into(),
+    }
+}
+
 impl EngineHandle {
     pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
         Self { inner }
@@ -339,20 +355,7 @@ impl EngineHandle {
     pub fn status_text(s: &EngineStatus) -> String {
         let mut t = s.summary.clone();
         for f in &s.folders {
-            let what = match f.status {
-                FolderStatus::Synced => "up to date".to_string(),
-                FolderStatus::SyncedWithErrors => "up to date (some files couldn't be read)".into(),
-                FolderStatus::Indexing | FolderStatus::Pending => {
-                    format!("indexing {} of {} files", f.files_indexed, f.files_total)
-                }
-                FolderStatus::Scanning => "looking for changes".into(),
-                FolderStatus::Partial => "partly indexed (some folders couldn't be opened)".into(),
-                FolderStatus::Paused => "paused".into(),
-                FolderStatus::Unavailable => {
-                    "not available (drive unplugged or folder moved)".into()
-                }
-                FolderStatus::Error => "has a problem; open Selene Retrieval for details".into(),
-            };
+            let what = folder_words(f.status, f.files_indexed, f.files_total);
             t.push_str(&format!("\n- {}: {what}", f.display_name));
         }
         if s.catch_up.is_some_and(|c| c.done < c.total) {
@@ -989,7 +992,23 @@ impl EngineHandle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let resp = run_blocking(async move { searcher.search(&req).await }).await?;
+        let resp = match run_blocking(async move { searcher.search(&req).await }).await {
+            Ok(r) => r,
+            Err(e) => {
+                // A damaged vector table: replace it in the background (the writer may be idle).
+                if e.code == ErrorCode::Corrupt {
+                    let h = self.clone();
+                    let seen = Error::new(ErrorCode::Corrupt)
+                        .with_detail(e.ctx.detail.clone().unwrap_or_default());
+                    self.track_task(tokio::spawn(async move {
+                        if let Err(re) = h.repair_damaged_vectors(&seen).await {
+                            tracing::error!(target: "sr_engine::repair", code = %re.code, err = %re, "search index repair failed");
+                        }
+                    }));
+                }
+                return Err(e);
+            }
+        };
         let hits = resp
             .hits
             .into_iter()
@@ -1096,14 +1115,31 @@ impl EngineHandle {
         stop: &tokio_util::sync::CancellationToken,
     ) -> Result<DrainReport, Error> {
         let mut total = DrainReport::default();
+        let mut repaired = false;
         loop {
             let (w, s) = (self.inner.writer.clone(), stop.clone());
-            let b = run_blocking(async move { w.drain_batch(&s).await }).await?;
+            let b = match run_blocking(async move { w.drain_batch(&s).await }).await {
+                Ok(b) => b,
+                // A damaged vector table fails every retry the same way: replace it (once per
+                // call) and go on with the new one.
+                Err(e) if !repaired && e.code == ErrorCode::Corrupt => {
+                    tracing::error!(target: "sr_engine::writer", err = %e, "index commit failed: search index damaged");
+                    if self.repair_damaged_vectors(&e).await? == 0 {
+                        return Err(e);
+                    }
+                    repaired = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             self.after_batch(&b).await?;
             total.absorb(&b);
             if !b.more || b.stopped || b.batches == 0 {
                 break;
             }
+        }
+        if !total.more && !total.stopped {
+            self.repair_finished();
         }
         Ok(total)
     }

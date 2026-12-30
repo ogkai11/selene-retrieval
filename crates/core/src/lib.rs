@@ -1,5 +1,5 @@
 //! sr-core: ingest (extract client, chunking, EmbedBatcher), index (Lance, tantivy, outbox apply,
-//! replay, purge), query (dense, BM25, RRF, rerank, MMR, hydrate), answer, enhance, iterate, files.
+//! replay, purge), query (dense, BM25, RRF, rerank, MMR, hydrate), answer, enhance, scout, files.
 //!
 //! M1 (agent M1-E) implements:
 //! * [`ingest::chunk`]: fixed 400/48-token chunking (Amendment 3.5) with tree-sitter for code,
@@ -15,10 +15,12 @@
 //!
 //! Catalog and provider access goes through the narrow traits in [`index::source`] and
 //! [`index::Embedder`] / [`query::Reranker`]; sr-engine adapts them to sr-catalog / sr-providers.
-//! [`answer`], [`enhance`] and [`iterate`] (M3) use `sr_providers::LlmProvider` directly (the trait
-//! crate only: the workspace entry has no default features, so no ORT, TLS or genai here).
+//! [`answer`] (M3) and [`scout`] (Amendment 19) use `sr_providers::LlmProvider` directly (the
+//! trait crate only: the workspace entry has no default features, so no ORT, TLS or genai here).
 //! Every LanceDB call runs under [`guard`] (`catch_unwind`, Amendment 3.12).
 
+/// Escaping of untrusted text inside our own request tags.
+pub mod fence;
 pub mod guard;
 pub mod index;
 pub mod ingest;
@@ -44,7 +46,6 @@ pub mod files {
 
 /// Answers from the user's files: bounded, cancellable `read_file` loop, cited (M3-Q).
 pub mod answer;
-/// Prompt enhancement, ported from Selene's V2 enhancer (M3-Q).
-pub mod enhance;
-/// Deeper answers: the secondary LLM iteration pass, off by default (M3-Q).
-pub mod iterate;
+/// The survey: every file looked at, selected passages read in full, every fact checked
+/// (Amendment 19). Thorough answers and the Prompt Enhancer.
+pub mod scout;

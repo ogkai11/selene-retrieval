@@ -17,11 +17,21 @@
 //! `GetDriveTypeW` on a NUL-terminated UTF-16 buffer we own. On macOS: `getfsstat(MNT_NOWAIT)`
 //! into a zero-initialised `statfs` buffer we own and size (drive kind).
 //!
-//! macOS: identity = `(st_dev, st_ino)`; online-only = `SF_DATALESS` (iCloud Drive / File
-//! Provider placeholders), read from `lstat` flags, which never downloads the file.
+//! macOS: identity = `(volume id, st_ino)`; online-only = `SF_DATALESS` (iCloud Drive / File
+//! Provider placeholders), read from `lstat` flags, which never downloads the file. The volume id
+//! is the volume's UUID (`getattrlist` `ATTR_VOL_UUID` on its mount point), folded to 64 bits with
+//! the top bit set ([`MAC_VOLUME_ID_BIT`]); not `st_dev`, which is handed out as volumes mount
+//! and can differ after a restart (a folder then looked like it had moved to another drive and
+//! stayed "unavailable" for good). Catalogs that stored `st_dev` are upgraded in place by the
+//! reconciler. Reviewed-unsafe on macOS also: `statfs` and `getattrlist` into zero-initialised
+//! out-structs we own and size, with NUL-terminated paths we own.
 
 use std::io;
 use std::path::Path;
+
+/// macOS: set in every volume id taken from a volume UUID (or the mount source), never in an
+/// `st_dev` (a 32-bit `dev_t`) stored by earlier builds, so the reconciler can tell them apart.
+pub const MAC_VOLUME_ID_BIT: u64 = 1 << 63;
 
 /// Identity of a file on its volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,10 +150,124 @@ mod imp {
         let md = std::fs::metadata(path)?;
         let mut file_id = [0u8; 16];
         file_id[..8].copy_from_slice(&md.ino().to_le_bytes());
+        #[cfg(target_os = "macos")]
+        let volume_serial = mac_volume::id(path, md.dev());
+        #[cfg(not(target_os = "macos"))]
+        let volume_serial = md.dev();
         Ok(FileIdentity {
-            volume_serial: md.dev(),
+            volume_serial,
             file_id,
         })
+    }
+
+    /// The volume id of macOS identities (see the module docs).
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub(super) mod mac_volume {
+        use std::collections::HashMap;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        use super::super::MAC_VOLUME_ID_BIT;
+
+        /// `st_dev` is stable while a volume stays mounted, so the id is looked up once per
+        /// device and minute, not once per file of a scan; the minute bounds how long a device
+        /// number reused by another volume could map to the old one.
+        const CACHE_TTL: Duration = Duration::from_secs(60);
+
+        pub fn id(path: &Path, dev: u64) -> u64 {
+            static CACHE: OnceLock<Mutex<HashMap<u64, (u64, Instant)>>> = OnceLock::new();
+            let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let lock = || {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if let Some((v, at)) = lock().get(&dev).copied()
+                && at.elapsed() < CACHE_TTL
+            {
+                return v;
+            }
+            let v = lookup(path).unwrap_or(dev);
+            lock().insert(dev, (v, Instant::now()));
+            v
+        }
+
+        fn text(b: &[libc::c_char]) -> Vec<u8> {
+            b.iter()
+                .map(|c| c.to_ne_bytes()[0])
+                .take_while(|c| *c != 0)
+                .collect()
+        }
+
+        /// The volume UUID; for a volume without one (some network file systems), where it is
+        /// mounted from (`//user@server/share`) and its type, which a restart does not change.
+        fn lookup(path: &Path) -> Option<u64> {
+            let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+            // SAFETY: an all-zero statfs is a valid value.
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c` is NUL-terminated and `st` is writable; both outlive the call.
+            if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+                return None;
+            }
+            if let Some(u) = volume_uuid(&text(&st.f_mntonname))
+                && u != [0u8; 16]
+            {
+                return Some(from_uuid(&u));
+            }
+            let mut key = text(&st.f_mntfromname);
+            key.push(0);
+            key.extend(text(&st.f_fstypename));
+            Some(fnv1a(&key) | MAC_VOLUME_ID_BIT)
+        }
+
+        /// `ATTR_VOL_UUID` of the volume mounted at `mount_point` (volume attributes are only
+        /// answered for a volume's root).
+        fn volume_uuid(mount_point: &[u8]) -> Option<[u8; 16]> {
+            #[repr(C)]
+            struct Buf {
+                length: u32,
+                uuid: [u8; 16],
+            }
+            let c = CString::new(mount_point).ok()?;
+            // SAFETY: an all-zero attrlist is a valid value.
+            let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
+            al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+            al.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+            let mut buf = Buf {
+                length: 0,
+                uuid: [0; 16],
+            };
+            // SAFETY: `c` is NUL-terminated; `al` and `buf` are owned, writable and sized as
+            // passed; all outlive the call.
+            let r = unsafe {
+                libc::getattrlist(
+                    c.as_ptr(),
+                    (&raw mut al).cast(),
+                    (&raw mut buf).cast(),
+                    std::mem::size_of::<Buf>(),
+                    0,
+                )
+            };
+            (r == 0 && buf.length as usize >= std::mem::size_of::<Buf>()).then_some(buf.uuid)
+        }
+
+        pub(crate) fn from_uuid(u: &[u8; 16]) -> u64 {
+            let (a, b) = u.split_at(8);
+            let a = u64::from_be_bytes(a.try_into().unwrap_or_default());
+            let b = u64::from_be_bytes(b.try_into().unwrap_or_default());
+            (a ^ b) | MAC_VOLUME_ID_BIT
+        }
+
+        /// FNV-1a: stable across Rust versions and runs (unlike `DefaultHasher`).
+        fn fnv1a(b: &[u8]) -> u64 {
+            b.iter().fold(0xcbf2_9ce4_8422_2325, |h, x| {
+                (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3)
+            })
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -300,5 +424,39 @@ mod tests {
         let f = root.join("a.txt");
         std::fs::write(&f, "a").unwrap();
         assert!(!is_online_only(&std::fs::symlink_metadata(&f).unwrap()));
+    }
+
+    /// `st_dev` changed across a restart on a user's Mac, and every folder looked moved; the
+    /// volume id is the volume UUID, so it is the same for every file of the volume and is never
+    /// a `dev_t`.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_volume_id_is_the_volume_uuid_not_st_dev() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let f = root.join("a.txt");
+        std::fs::write(&f, "a").unwrap();
+        let id = identity(&f).unwrap().volume_serial;
+        assert_ne!(id & MAC_VOLUME_ID_BIT, 0, "{id:#x} is not a volume id");
+        assert_ne!(id, std::fs::metadata(&f).unwrap().dev());
+        assert_eq!(
+            identity(&root).unwrap().volume_serial,
+            id,
+            "same volume, same id"
+        );
+        // The temp dir is on the Data volume; its mount point answers with the same UUID.
+        let data = Path::new("/System/Volumes/Data");
+        if data.exists()
+            && std::fs::metadata(data).unwrap().dev() == std::fs::metadata(&f).unwrap().dev()
+        {
+            assert_eq!(identity(data).unwrap().volume_serial, id);
+        }
+        let u = [0xAB; 16];
+        assert_eq!(
+            imp::mac_volume::from_uuid(&u),
+            MAC_VOLUME_ID_BIT,
+            "halves XOR to 0"
+        );
     }
 }

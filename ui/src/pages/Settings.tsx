@@ -32,6 +32,7 @@ import {
   useErrorToast,
 } from "@/lib/app";
 import { PATHS, usePolicy } from "@/lib/policy";
+import { askForSurvey } from "@/lib/consent";
 import { askConsent } from "@/lib/store";
 import { isMac, OS_NAME, START_AT_LOGIN, UNINSTALL_HINT } from "@/lib/platform";
 
@@ -144,7 +145,7 @@ function MultilingualOffer({ tier, change }: { tier: TierView | null; change: Mo
   );
 }
 
-/** Page 13 · Answers: extra search rounds for deeper answers (1–5). Advanced only, with a provider. */
+/** Page 13 · Answers: how often a full look may go back to the files (1–5). Advanced only, with a provider. */
 function DeeperRounds() {
   const status = useProviderStatus();
   const qc = useQueryClient();
@@ -165,12 +166,12 @@ function DeeperRounds() {
   return (
     <div className="flex items-center justify-between gap-4">
       <div className="min-w-0">
-        <label htmlFor={`${ids}-n`}>Extra search rounds for deeper answers</label>
+        <label htmlFor={`${ids}-n`}>Times it may look again for what's missing</label>
         {managed ? (
           <ManagedLine field={managed} id={`${ids}-h`} />
         ) : (
           <span id={`${ids}-h`} className="block text-muted-foreground">
-            1 to 5. Used only when Deeper answers is on. More rounds use more AI credits.
+            1 to 5. For deeper answers and the Prompt Enhancer. More is slower and uses more of your AI plan.
           </span>
         )}
       </div>
@@ -394,6 +395,12 @@ function AnswersCard({ focus }: { focus: boolean }) {
     }
     void save(on, null);
   };
+  /** Deeper answers read whole files, so turning them on asks for that when it isn't allowed yet. */
+  const setDeeper = async (on: boolean) => {
+    const consented = consents.data?.find((c) => c.purpose === "survey")?.allowed ?? false;
+    if (on && !consented && !(await askForSurvey())) return;
+    await save(null, on);
+  };
 
   return (
     <Card className="space-y-4">
@@ -414,13 +421,13 @@ function AnswersCard({ focus }: { focus: boolean }) {
             onChange={setAnswers}
           />
           <SwitchRow
-            label="Deeper answers (uses more AI credits, slower)"
-            help={`Searches again up to ${a.max_rounds} more times when the first answer isn't enough.`}
+            label="Deeper answers"
+            help="Looks at every file in your folders and reads the ones that matter. Slower, uses more of your AI plan."
             checked={a.deeper_answers}
             managed={sectionLock ? null : deeperLock}
             lockedBy={sectionLock ? `${ids}-sec` : undefined}
             blockedHelp={sectionLock || a.answers_enabled ? undefined : "Turn on answers first."}
-            onChange={(v) => void save(null, v)}
+            onChange={(v) => void setDeeper(v)}
           />
         </>
       )}

@@ -490,11 +490,28 @@ pub fn upgrade_volume_serial(
     if low == full {
         return Ok(None);
     }
+    replace_volume_serial(conn, id, low, full, now)
+}
+
+/// One-time switch of a folder's stored volume serial from `from` to `to`, for the folder and
+/// every file row that still carries `from` (rename detection matches on it): the pre-V3 32-bit
+/// upgrade above, and on macOS `st_dev` → volume UUID id. Returns the files updated, or `None`
+/// if the folder did not hold `from`.
+pub fn replace_volume_serial(
+    conn: &Connection,
+    id: FolderId,
+    from: u64,
+    to: u64,
+    now: i64,
+) -> Result<Option<usize>> {
+    if from == to {
+        return Ok(None);
+    }
     atomic(conn, |c| {
         let n = c
             .execute(
                 "UPDATE folders SET volume_serial = ?2, updated_at = ?4 WHERE id = ?1 AND volume_serial = ?3",
-                params![id.to_bytes(), vs_to_sql(full), vs_to_sql(low), now],
+                params![id.to_bytes(), vs_to_sql(to), vs_to_sql(from), now],
             )
             .db()?;
         if n == 0 {
@@ -503,7 +520,7 @@ pub fn upgrade_volume_serial(
         let files = c
             .execute(
                 "UPDATE files SET volume_serial = ?2 WHERE folder_id = ?1 AND volume_serial = ?3",
-                params![id.to_bytes(), vs_to_sql(full), vs_to_sql(low)],
+                params![id.to_bytes(), vs_to_sql(to), vs_to_sql(from)],
             )
             .db()?;
         Ok(Some(files))

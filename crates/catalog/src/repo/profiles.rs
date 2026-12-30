@@ -431,6 +431,50 @@ pub fn activate_index(
     })
 }
 
+/// Self-heal for a damaged vector table: retire the active index of `collection_id` and make a
+/// new, empty index of the **same** profile active in its place, in one transaction. Unlike
+/// [`create_vector_index`] its watermark is 0, not the outbox head: the new table holds nothing,
+/// so every op still in the outbox must reach it (and none may be pruned before it does). The
+/// caller re-queues the files that were already indexed. Returns `(new index, retired id)`.
+pub fn replace_active_index(
+    conn: &Connection,
+    collection_id: CollectionId,
+    now: i64,
+) -> Result<(VectorIndexRecord, VectorIndexId)> {
+    atomic(conn, |c| {
+        let (old, _) = active_index(c, collection_id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound).with_detail("collection has no active index")
+        })?;
+        c.execute(
+            "UPDATE vector_indexes SET state = 'retired', retired_at = ?2 WHERE id = ?1",
+            params![old.id.to_bytes(), now],
+        )
+        .db()?;
+        let id = VectorIndexId::new();
+        c.execute(
+            "INSERT INTO vector_indexes(id, collection_id, profile_id, dims, lance_table, state, start_seq,
+                 created_at, activated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?6)",
+            params![
+                id.to_bytes(),
+                collection_id.to_bytes(),
+                old.profile_id,
+                old.dims,
+                format!("vec_{}", id.to_string().to_ascii_lowercase()),
+                now
+            ],
+        )
+        .db()?;
+        outbox::set_watermark(c, Store::Lance, &id.to_bytes(), 0)?;
+        c.execute(
+            "UPDATE collections SET active_index_id = ?1 WHERE id = ?2",
+            params![id.to_bytes(), collection_id.to_bytes()],
+        )
+        .db()?;
+        Ok((vector_index(c, id)?, old.id))
+    })
+}
+
 /// Marks a shadow build failed (e.g. `ModelIncompatible`); the active index is untouched.
 pub fn fail_index(conn: &Connection, id: VectorIndexId, code: ErrorCode) -> Result<()> {
     conn.execute(

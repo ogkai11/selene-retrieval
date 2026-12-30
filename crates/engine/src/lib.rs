@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! data dir rule → settings.toml (zero-config: created with defaults) → catalog open
-//!   → start_epoch (fences old leases) → embedder (bundled model, sha256-checked) + profile
+//!   → start_epoch (fences old leases) → embedder (model files checked, loaded at first use)
+//!     + profile
 //!   → open stores per collection (Lance table of the ACTIVE index + tantivy) → StoreRegistry
 //!   → copy each store's own watermark into the catalog cache → finalize_applied
 //!   → re-validate folder roots (unavailable, never deleted) → tier detection (silent; meta)
@@ -52,6 +53,7 @@ pub mod indexloc;
 /// Moving the search index to another drive (M4-E, page 32).
 pub mod indexmove;
 pub mod ingest;
+mod library;
 /// The AI provider: consent gate, chat provider slot, providers / consent / answers app-RPC (M3-Q).
 pub mod llm;
 /// The multilingual search model profile and its pins (M3-Q).
@@ -62,6 +64,8 @@ pub mod policy;
 pub mod recover;
 /// Background re-embed, atomic index swap, search-model change operations (M2-G).
 pub mod reembed;
+/// Self-heal for a damaged vector table: replaced by a new one and filled again (`Corrupt`).
+mod repair;
 /// In-flight app requests: cancel by id or with the session (M4-E, pages 27-28).
 pub mod requests;
 /// The local cross-encoder reranker: pinned download on consent, CPU, Advanced only (M3-Q).
@@ -97,7 +101,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use bus::EventBus;
 pub use clients::Scope;
-pub use handle::{AlsoAtOut, EngineHandle, SearchArgs, SearchHitOut, SearchOutput};
+pub use handle::{AlsoAtOut, EngineHandle, SearchArgs, SearchHitOut, SearchOutput, folder_words};
 pub use sr_common::api::FolderInfo;
 pub use sr_core::query::{Scores, SearchMode};
 
@@ -184,6 +188,10 @@ pub struct EngineConfig {
     /// M5-E (R-UX36): tokens the cross-encoder reads per pair (`None` = [`rerank::RERANK_MAX_TOKENS`]);
     /// the eval bench measures the speed / quality trade-off with it.
     pub rerank_max_tokens: Option<usize>,
+    /// Optional benchmark override for the map grader alone.
+    pub sweep_model: Option<String>,
+    /// The survey's reading model (`None` = the provider table's; the eval bench compares models).
+    pub reader_model: Option<String>,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -232,6 +240,8 @@ impl EngineConfig {
             llm: None,
             policy: None,
             rerank_max_tokens: None,
+            sweep_model: None,
+            reader_model: None,
         }
     }
 
@@ -392,6 +402,10 @@ pub(crate) struct Inner {
     pub(crate) clients: Mutex<clients::ClientsState>,
     /// M4-E: in-flight `answer` / `enhance_prompt` calls by request id (pages 27-28).
     pub(crate) requests: requests::Requests,
+    /// Prompts being worked out with the user (Amendment 19; in memory only).
+    pub(crate) threads: answers::Threads,
+    /// One line per file content for the survey's map (Amendment 19).
+    pub(crate) outlines: library::Outlines,
     /// M4-E: opt-in HTTP policy, tokens and listener state (page 29).
     pub(crate) http: httpctl::HttpControl,
     /// M5-C: CLI sign-in status cache and open sign-in windows.
@@ -591,7 +605,28 @@ impl Engine {
         // 5. The stores hold the truth; copy each store's own watermark into the catalog cache,
         // so a crash between a store commit and its acknowledgement cannot leave files pending
         // forever (4.11). No replay here: pending outbox work is applied after ready (4.24).
-        let wms = writer.watermarks().await?;
+        // A damaged vector table (`Corrupt`) is replaced here rather than failing start forever.
+        let mut repairs = 0usize;
+        let wms = loop {
+            match writer.watermarks().await {
+                Ok(w) => break w,
+                Err(e) if e.code == ErrorCode::Corrupt && repairs < collections.len() => {
+                    let Some(notice) =
+                        repair::repair_at_start(&cat, &vectors, &registry, &cfg.ann, &e).await?
+                    else {
+                        return Err(e);
+                    };
+                    repairs += 1;
+                    if !notices.iter().any(|n: &Notice| n.code == notice.code) {
+                        bus.publish(EngineEvent::Notice {
+                            notice: notice.clone(),
+                        });
+                        notices.push(notice);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let min_wm = wms.iter().map(|w| w.seq).min();
         cat.write(move |c| adapters::sync_watermark_cache(c, &wms))
             .await?;
@@ -727,6 +762,8 @@ impl Engine {
             default_group,
             clients: Mutex::new(clients::ClientsState::default()),
             requests: requests::Requests::default(),
+            threads: answers::Threads::default(),
+            outlines: library::Outlines::default(),
             http,
             #[cfg(feature = "remote")]
             cli: cli_signin::CliSignin::default(),
@@ -1053,42 +1090,49 @@ pub(crate) async fn requeue_for_lexical_rebuild(
     coll: CollectionId,
 ) -> Result<usize, Error> {
     let now = i64::try_from(sr_common::events::now_ms()).unwrap_or(i64::MAX);
-    cat.write(move |c| {
-        sr_catalog::atomic(c, |c| {
-            let mut st = c
-                .prepare(
-                    "SELECT f.id, f.version FROM files f JOIN folders d ON d.id = f.folder_id
-                     WHERE d.collection_id = ?1 AND f.state = 'indexed' AND f.version > 0
-                       AND EXISTS (SELECT 1 FROM chunks k WHERE k.file_id = f.id AND k.file_version = f.version)",
-                )
-                .map_err(sr_catalog::map_db_err)?;
-            let rows: Vec<(Vec<u8>, i64)> = st
-                .query_map([coll.to_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(sr_catalog::map_db_err)?
-                .collect::<Result<_, _>>()
-                .map_err(sr_catalog::map_db_err)?;
-            drop(st);
-            let mut n = 0usize;
-            for (id, version) in rows {
-                let Ok(b) = <[u8; 16]>::try_from(id.as_slice()) else {
-                    continue;
-                };
-                sr_catalog::repo::outbox::append(
-                    c,
-                    coll,
-                    None,
-                    None,
-                    Some(sr_common::ids::FileId::from_bytes(b)),
-                    sr_catalog::model::IndexOpKind::Upsert,
-                    version,
-                    now,
-                )?;
-                n += 1;
-            }
-            Ok(n)
-        })
-    })
-    .await
+    cat.write(move |c| sr_catalog::atomic(c, |c| requeue_indexed_files(c, coll, now)))
+        .await
+}
+
+/// The catalog half of [`requeue_for_lexical_rebuild`], for callers that need it in their own
+/// transaction (the damaged-vector-table repair, [`repair`]): an `upsert` op for every indexed
+/// file of `coll` with chunks at its current version. Returns how many.
+pub(crate) fn requeue_indexed_files(
+    c: &rusqlite::Connection,
+    coll: CollectionId,
+    now: i64,
+) -> Result<usize, Error> {
+    let mut st = c
+        .prepare(
+            "SELECT f.id, f.version FROM files f JOIN folders d ON d.id = f.folder_id
+             WHERE d.collection_id = ?1 AND f.state = 'indexed' AND f.version > 0
+               AND EXISTS (SELECT 1 FROM chunks k WHERE k.file_id = f.id AND k.file_version = f.version)",
+        )
+        .map_err(sr_catalog::map_db_err)?;
+    let rows: Vec<(Vec<u8>, i64)> = st
+        .query_map([coll.to_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sr_catalog::map_db_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sr_catalog::map_db_err)?;
+    drop(st);
+    let mut n = 0usize;
+    for (id, version) in rows {
+        let Ok(b) = <[u8; 16]>::try_from(id.as_slice()) else {
+            continue;
+        };
+        sr_catalog::repo::outbox::append(
+            c,
+            coll,
+            None,
+            None,
+            Some(sr_common::ids::FileId::from_bytes(b)),
+            sr_catalog::model::IndexOpKind::Upsert,
+            version,
+            now,
+        )?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Folders' `(id, root)` from the catalog (blocking helper for sandbox rebuilds).

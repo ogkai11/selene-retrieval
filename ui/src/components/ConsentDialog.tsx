@@ -40,6 +40,11 @@ function copy(purpose: ConsentPurpose, provider: string): { title: string; body:
         title: `Send your search text to ${provider}?`,
         body: `Each search you make is sent to ${provider} to find matches.`,
       };
+    case "survey":
+      return {
+        title: `Let ${provider} read the files that matter?`,
+        body: `To find everything a question or a prompt needs, Selene Retrieval sends ${provider} the names and headings of all files in your folders, and the full text of the files that look important. Private files such as .env are never sent. Without this, only short matching parts are sent.`,
+      };
   }
 }
 
@@ -61,6 +66,8 @@ function Dialog({ ask, onClose }: { ask: ConsentAsk; onClose: () => void }) {
   const provider = status?.provider_name ?? ask.providerName ?? "your AI provider";
   const { title, body } = copy(ask.purpose, provider);
   const strong = ask.purpose === "embed_doc";
+  // Whole files leave the computer: [Allow] needs a click or Tab + Enter, it is never the default.
+  const noDefault = strong || ask.purpose === "survey";
   const files = (view?.folders ?? []).filter((f) => f.state !== "removing").reduce((n, f) => n + f.files_total, 0);
 
   const finish = (allowed: boolean) => {
@@ -110,8 +117,7 @@ function Dialog({ ask, onClose }: { ask: ConsentAsk; onClose: () => void }) {
           <Button ref={denyRef} variant="ghost" disabled={busy} onClick={() => finish(false)}>
             Don't allow
           </Button>
-          {/* The file-text variant has no default button: [Allow] needs a click or Tab + Enter. */}
-          <Button variant={strong ? "outline" : "default"} busy={busy} disabled={!status?.provider} onClick={() => void allow()}>
+          <Button variant={noDefault ? "outline" : "default"} busy={busy} disabled={!status?.provider} onClick={() => void allow()}>
             Allow
           </Button>
         </>

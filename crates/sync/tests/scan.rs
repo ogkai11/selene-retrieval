@@ -86,6 +86,8 @@ fn ignore_rules_gitignore_selene_defaults_denylist_and_presets() {
     // .env + server.pem (denylist), image.png, build.log (defaults), 2× .gitignore + app.exe
     // (not included); pruned directories and gitignored entries are not counted.
     assert_eq!(st.excluded, 7, "{st:?}");
+    // What only its type left out is remembered by kind; programs and pictures are nobody's text.
+    assert_eq!(st.other_types, [(".gitignore".to_string(), 2)].into());
     assert_eq!(index_jobs(&fx, id), 3);
 
     // Now exclude a directory by user glob and switch the preset: the next scan sweeps.

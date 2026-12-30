@@ -29,6 +29,7 @@ use sr_common::error::Error;
 
 use super::status::AuthInfo;
 use super::{CliKind, classify};
+use crate::llm::Effort;
 
 /// Tool-like features switched off in every run (`-c features.<name>=false`). Unknown names
 /// are ignored by Codex, so the list may name features newer or older versions have.
@@ -46,6 +47,7 @@ pub const TOOL_FEATURES: &[&str] = &[
     "computer_use",
     "image_generation",
     "view_image",
+    "apply_patch_freeform",
     "multi_agent",
     "multi_agent_v2",
     "code_mode",
@@ -76,9 +78,10 @@ pub fn overrides() -> Vec<String> {
     for f in TOOL_FEATURES {
         c(format!("features.{f}=false"));
     }
+    c("features.skip_host_skill_discovery=true".into());
     c("mcp_servers={}".into());
-    c("include_apply_patch_tool=false".into());
-    c("include_view_image_tool=false".into());
+    // Codex 0.178 rejects the old top-level include_*_tool overrides.
+    // Both feature switches above apply to the lock probe and the actual call.
     c("tools.web_search=false".into());
     c("web_search=disabled".into());
     c("project_doc_max_bytes=0".into());
@@ -124,8 +127,9 @@ pub fn split_model_in(model: &str, listed: &[&str]) -> (String, Option<&'static 
     (model.to_string(), None)
 }
 
-/// The `exec` command line (without the executable). `user_config`: see the module docs.
-pub fn exec_args(model: &str, cwd: &str, user_config: bool) -> Vec<String> {
+/// The `exec` command line (without the executable). `user_config`: see the module docs. An effort
+/// in the model id (`gpt-6-luna-low`) is the user's own choice and wins over `effort`.
+pub fn exec_args(model: &str, cwd: &str, user_config: bool, effort: Option<Effort>) -> Vec<String> {
     let mut a = overrides();
     a.extend(
         [
@@ -147,7 +151,8 @@ pub fn exec_args(model: &str, cwd: &str, user_config: bool) -> Vec<String> {
     if !user_config {
         a.push("--ignore-user-config".into());
     }
-    let (m, effort) = split_model(model);
+    let (m, chosen) = split_model(model);
+    let effort = chosen.or(effort.map(Effort::as_str));
     if !m.is_empty() {
         a.push("-m".into());
         a.push(m);
@@ -291,7 +296,12 @@ mod tests {
 
     #[test]
     fn exec_args_lock_the_tools() {
-        let a = exec_args("gpt-5.4-low", r"C:\Temp\sr-cli-1", false);
+        let a = exec_args(
+            "gpt-5.4-low",
+            r"C:\Temp\sr-cli-1",
+            false,
+            Some(Effort::High),
+        );
         let i = a.iter().position(|x| x == "exec").unwrap();
         // Global overrides come before the subcommand.
         assert!(a[..i].iter().any(|x| x == "features.shell_tool=false"));
@@ -324,9 +334,24 @@ mod tests {
         }
         // No quotes / `%` reach cmd.exe through the npm shim.
         assert!(a.iter().all(|x| !x.contains(['"', '%', '\n'])));
-        let u = exec_args("gpt-5.4", "C:\\T", true);
+        let e = exec_args("gpt-5.4", "C:\\T", true, Some(Effort::Low));
+        assert!(e.iter().any(|x| x == "model_reasoning_effort=low"));
+        let u = exec_args("gpt-5.4", "C:\\T", true, None);
         assert!(!u.iter().any(|x| x == "--ignore-user-config"));
         assert!(!u.iter().any(|x| x.starts_with("model_reasoning_effort")));
+    }
+
+    #[test]
+    fn feature_probe_and_execution_use_the_same_compatible_overrides() {
+        let probe = features_args();
+        let run = exec_args("gpt-6.3-astra-medium", "/empty", false, Some(Effort::Low));
+        assert!(run.starts_with(&probe[..probe.len() - 2]));
+        for key in ["shell_tool", "view_image", "apply_patch_freeform"] {
+            assert!(probe.contains(&format!("features.{key}=false")));
+        }
+        assert!(!run.iter().any(|a| a.starts_with("include_")));
+        assert!(run.contains(&"gpt-6.3-astra".to_owned()));
+        assert!(run.contains(&"model_reasoning_effort=medium".to_owned()));
     }
 
     #[test]
@@ -379,7 +404,7 @@ mod tests {
             let (base, effort) = split_model(id);
             assert!(ids.contains(&base.as_str()), "{id} -> {base}");
             assert_eq!(effort.is_some(), base != *id, "{id}");
-            let a = exec_args(id, "C:\\T", false);
+            let a = exec_args(id, "C:\\T", false, None);
             let after = |flag: &str| a.iter().position(|x| x == flag).map(|j| a[j + 1].clone());
             assert_eq!(after("-m").as_deref(), Some(base.as_str()), "{id}");
             assert_eq!(

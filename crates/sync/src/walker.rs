@@ -16,7 +16,7 @@
 //!   an error without a path poisons the whole pass (no deletes anywhere). The catalog sweeps
 //!   unseen files only below complete directories.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -27,7 +27,7 @@ use sr_common::error::{Error, ErrorCode, Result};
 use sr_common::sandbox::{Sandbox, Violation, path_key};
 use tokio_util::sync::CancellationToken;
 
-use crate::filter::{Excluded, PathFilter, extension_of};
+use crate::filter::{Excluded, PathFilter, extension_of, may_be_text};
 use crate::fsid;
 use crate::rules::{FolderRules, SELENEIGNORE};
 
@@ -58,9 +58,29 @@ pub struct WalkStats {
     pub rejected: u64,
     pub links_skipped: u64,
     pub errors: u64,
+    /// Files left out only because of their type, by extension (by name without one); without
+    /// this nobody learns that they exist. At most [`OTHER_TYPES`] kinds.
+    pub other_types: BTreeMap<String, u64>,
 }
 
+/// Kinds counted in [`WalkStats::other_types`].
+const OTHER_TYPES: usize = 200;
+
 impl WalkStats {
+    fn count_type(&mut self, name: &str) {
+        let ext = extension_of(name);
+        let kind = if ext.is_empty() {
+            name.to_string()
+        } else if may_be_text(&ext) {
+            format!(".{ext}")
+        } else {
+            return;
+        };
+        if self.other_types.len() < OTHER_TYPES || self.other_types.contains_key(&kind) {
+            *self.other_types.entry(kind).or_default() += 1;
+        }
+    }
+
     fn count(&mut self, e: Excluded) {
         match e {
             Excluded::Default => self.excluded_default += 1,
@@ -241,6 +261,9 @@ pub fn walk(
         }
         if let Err(x) = spec.filter.check_file_with(&rel, Some(&spec.rules)) {
             stats.count(x);
+            if x == Excluded::NotIncluded {
+                stats.count_type(rel.rsplit('/').next().unwrap_or(&rel));
+            }
             continue;
         }
         let md = match entry.metadata() {

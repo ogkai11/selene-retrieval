@@ -14,7 +14,7 @@
 //! * [`GpuContext::record_load`]: caches the iGPU / small-dGPU probe outcome per driver version.
 //!
 //! Everything here is silent: no user-visible error, only `ep.changed` (diagnostics) and logs.
-//! Queries always embed on the CPU (4.27; the provider keeps a CPU session for them).
+//! Queries always embed on the CPU (4.27; the provider loads a CPU session for them on demand).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -226,10 +226,17 @@ impl GpuContext {
                 Ok(Arc::new(c) as Arc<dyn sr_providers::EmbeddingProvider>)
             })
         });
+        // Documents may leave the GPU later (first load refused, runtime fault): then nothing
+        // waits for a full-screen app any more.
+        let e = Arc::new(e);
+        let docs = e.clone();
+        let busy: crate::fullscreen::BusyProbe = Arc::new(move || {
+            docs.active_ep() == EpActive::DirectMl && sr_providers::dxgi::foreground_busy()
+        });
         Arc::new(crate::fullscreen::FullscreenFallback::new(
-            Arc::new(e),
+            e,
             build,
-            Arc::new(sr_providers::dxgi::foreground_busy),
+            busy,
             wait.clone(),
         ))
     }

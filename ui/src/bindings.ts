@@ -161,6 +161,11 @@ export const commands = {
 	cancelRequest: (requestId: string) => typedError<boolean, UiError>(__TAURI_INVOKE("cancel_request", { requestId })),
 	/**  [Improve prompt] (page 28): only the prompt and the scope are sent. */
 	enhancePrompt: (prompt: string, folderIds: string[] | null, requestId: string) => typedError<EnhanceView, UiError>(__TAURI_INVOKE("enhance_prompt", { prompt, folderIds, requestId })),
+	/**
+	 *  [Update prompt] (page 28): the next version, from the user's answers and / or a note;
+	 *  `edited` = the prompt after the user changed it by hand.
+	 */
+	refinePrompt: (thread: string, replies: ReplyInput[], note: string | null, edited: string | null, requestId: string) => typedError<EnhanceView, UiError>(__TAURI_INVOKE("refine_prompt", { thread, replies, note, edited, requestId })),
 	getActivity: (beforeId: number | null) => typedError<ActivityPageView, UiError>(__TAURI_INVOKE("get_activity", { beforeId })),
 	getEgress: (beforeId: number | null, provider: string | null) => typedError<EgressPageView, UiError>(__TAURI_INVOKE("get_egress", { beforeId, provider })),
 	getServiceClients: () => typedError<ServiceClientsView, UiError>(__TAURI_INVOKE("get_service_clients")),
@@ -285,8 +290,14 @@ export type AnswerView = {
 	sources: SourceView[],
 	provider_name: string | null,
 	model: string | null,
-	/**  Extra search rounds used (deeper answers). */
+	/**  Times a deeper answer went back to the files. */
 	rounds: number,
+	/**  What the answer could not find in the folders. */
+	missing: MissingView[],
+	/**  What the search index can't see right now (plain sentences). */
+	notes: string[],
+	/**  Deeper answers only. */
+	coverage: CoverageView | null,
 	/**  Nothing matched: no provider call was made (page 27 no-match line). */
 	no_good_match: boolean,
 	no_folders: boolean,
@@ -493,7 +504,9 @@ export type ConsentPurpose =
 /**  The text of your files (remote embeddings): the stronger wording. */
 "embed_doc" | 
 /**  Your search text (remote embeddings). */
-"embed_query";
+"embed_query" | 
+/**  Your file list and the full text of the files that matter (thorough answers and prompts). */
+"survey";
 
 /**
  *  The service needs a consent the user hasn't given yet (e.g. Claude asked for an answer): the
@@ -511,6 +524,19 @@ export type ConsentRequest = {
 export type ConsentRow = {
 	purpose: ConsentPurpose,
 	allowed: boolean,
+};
+
+/**  What a survey looked at (Amendment 19). Counted by the service, never claimed by the model. */
+export type CoverageView = {
+	files_in_scope: number,
+	files_considered: number,
+	files_read: number,
+	files_read_in_part?: number,
+	facts: number,
+	/**  Files or passages that may matter and were not read. */
+	not_read: string[],
+	/**  Unread locations whose relevance the file list review could not establish. */
+	unassessed?: string[],
 };
 
 /**  Whether to show [Create a folder for me], and which folder it already is. */
@@ -567,17 +593,18 @@ export type EgressRowView = {
 	requested_by: string,
 };
 
-/**  Page 28 result. */
+/**  Page 28 result. Every text is plain text; the prompt is Markdown shown as it is. */
 export type EnhanceView = {
-	/**  The improved prompt (plain text). */
 	prompt: string,
-	/**  The prompt changed. */
-	enhanced: boolean,
-	/**  The heuristic fallback wrote it: "Improved without AI this time ({provider} didn't respond)." */
-	fallback: boolean,
+	/**  Goes back with [`refine`]; the service keeps it for two hours. */
+	thread: string,
+	questions: QuestionView[],
+	missing: MissingView[],
+	places: PlaceView[],
+	coverage: CoverageView,
+	/**  What the search index can't see right now, or what the result had to do without. */
+	notes: string[],
 	provider_name: string | null,
-	/**  File names of the context used ("Used context from {n} files"). */
-	files: string[],
 };
 
 /**  Pre-scan estimate shown in the wizard. */
@@ -816,6 +843,13 @@ export type ManagedFieldView = {
 	detail: string | null,
 };
 
+/**  Something that was looked for and not found. */
+export type MissingView = {
+	what: string,
+	/**  Names and places it was looked for under; may be empty. */
+	looked_for: string,
+};
+
 export type ModelChangeView = {
 	step: ModelStep,
 	/**  Progress: MB for a download, chunks for the re-index. */
@@ -860,6 +894,20 @@ export type Overall =
 "starting" | "no_folders" | "indexing" | "synced" | 
 /**  Something needs the user (folder unavailable, service down). */
 "problem";
+
+/**  A checked place in the user's files behind the prompt. */
+export type PlaceView = {
+	/**  Absolute path ([Show in folder]). */
+	path: string,
+	rel_path: string,
+	file_name: string,
+	folder_name: string,
+	line_start: number,
+	line_end: number,
+	/**  What is there, in one sentence. */
+	text: string,
+	essential: boolean,
+};
 
 /**  What the organisation's policy sets. Empty = no policy (the default). */
 export type PolicyView = {
@@ -930,6 +978,17 @@ export type ProviderStatus = {
 	remote_rerank: boolean,
 };
 
+/**  A question to the user whose answer changes the prompt. */
+export type QuestionView = {
+	question: string,
+	/**  What changes with the answer. */
+	why: string,
+	/**  0 to 4 short answers; the user may always write their own. */
+	options: string[],
+	/**  Index of the option the prompt already assumes. */
+	recommended: number,
+};
+
 /**  [Move the index back] / [Start fresh] (R34). */
 export type RecoverChoice = 
 /**  Use the earlier complete copy again (changes since the move are picked up by a re-scan). */
@@ -941,6 +1000,12 @@ export type RecoverChoice =
 "start_fresh";
 
 export type ReindexPolicy = "smart" | "always" | "never";
+
+/**  The user's answer to one question. */
+export type ReplyInput = {
+	question: string,
+	answer: string,
+};
 
 /**  One result card: a file with its hits, best first. */
 export type ResultFile = {

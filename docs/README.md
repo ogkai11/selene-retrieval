@@ -24,6 +24,7 @@ How to read them:
 | [06-output-efficiency-plan.md](06-output-efficiency-plan.md) | Making the MCP search and answer results shorter for AI apps (the tools are now `context_search` and `context_answer`). |
 | [07-default-folder-plan.md](07-default-folder-plan.md) | "Create a folder for me": the default folder in Documents. |
 | [08-broad-query-ranking.md](08-broad-query-ranking.md) | Ranking for broad "how does X work" questions. |
+| [09-survey.md](09-survey.md) | The survey behind thorough answers and the Prompt Enhancer: every file is looked at, facts are checked, gaps are named. Experiments, costs and results. |
 | [research/m1-wave2-integration-notes.md](research/m1-wave2-integration-notes.md) | Integration requirements collected while building the first engine. |
 | [research/m4-rpc-contract.md](research/m4-rpc-contract.md) | The contract between the desktop app and the background service (methods and events). |
 

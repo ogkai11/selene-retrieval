@@ -370,6 +370,45 @@ fn chunk_text_round_trips_and_hydrates() {
     );
 }
 
+/// The survey's map and whole texts (Amendment 19): current versions only, in path order.
+#[test]
+fn indexed_files_and_their_whole_text() {
+    let fx = setup();
+    let folder = add_folder(&fx.cat, fx.collection, &fx.root("m"));
+    let other = add_folder(&fx.cat, fx.collection, &fx.root("n"));
+    let b = add_file(&fx.cat, folder, "src/b.rs", 1);
+    let a = add_file(&fx.cat, folder, "a.md", 2);
+    add_file(&fx.cat, folder, "not-read-yet.md", 3);
+    let elsewhere = add_file(&fx.cat, other, "x.md", 4);
+    t1(&fx.cat, b, "old one\nold two\nold three");
+    t1(&fx.cat, b, "fn main() {}\n// ünïcödé ✓");
+    t1(&fx.cat, a, "# Title");
+    t1(&fx.cat, elsewhere, "other folder");
+    let (files, pieces) = fx
+        .cat
+        .read(move |c| {
+            Ok((
+                chunks::indexed_files(c, folder)?,
+                chunks::file_pieces(c, b)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|f| (f.rel_path.as_str(), f.ext.as_str()))
+            .collect::<Vec<_>>(),
+        [("a.md", "md"), ("src/b.rs", "rs")]
+    );
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|p| (p.byte_start, p.line_start, p.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, 1, "fn main() {}"), (13, 2, "// ünïcödé ✓")]
+    );
+}
+
 // --------------------------------------------------------------------------------- mark and sweep
 
 #[test]
@@ -599,6 +638,63 @@ fn shadow_index_swap_is_atomic_and_dims_are_enforced() {
         })
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Conflict);
+}
+
+/// Damaged-table repair: the same model, a new table, and a watermark of 0 (not the outbox head)
+/// so no pending op is pruned before the empty table has it.
+#[test]
+fn replace_active_index_keeps_the_model_and_replays_everything() {
+    let fx = setup();
+    let col = fx.collection;
+    let (old, old_prof) = fx
+        .cat
+        .read(move |c| profiles::active_index(c, col))
+        .unwrap()
+        .unwrap();
+    let (new, retired) = fx
+        .cat
+        .write_blocking(move |c| {
+            outbox::set_watermark(c, Store::Lance, &old.id.to_bytes(), 41)?;
+            profiles::replace_active_index(c, col, NOW)
+        })
+        .unwrap();
+    assert_eq!(retired, old.id);
+    assert_ne!(new.lance_table, old.lance_table);
+    assert_eq!(
+        (new.profile_id, new.dims, new.start_seq),
+        (old.profile_id, old.dims, 0)
+    );
+    let (act, prof) = fx
+        .cat
+        .read(move |c| profiles::active_index(c, col))
+        .unwrap()
+        .unwrap();
+    assert_eq!(act.id, new.id);
+    assert_eq!(prof.fingerprint, old_prof.fingerprint);
+    let (wm, state, active_id) = fx
+        .cat
+        .read(move |c| {
+            let wm = outbox::watermark(c, Store::Lance, &new.id.to_bytes())?;
+            let state: String = c
+                .query_row(
+                    "SELECT state FROM vector_indexes WHERE id = ?1",
+                    [old.id.to_bytes()],
+                    |r| r.get(0),
+                )
+                .map_err(sr_catalog::map_db_err)?;
+            let active: Vec<u8> = c
+                .query_row(
+                    "SELECT active_index_id FROM collections WHERE id = ?1",
+                    [col.to_bytes()],
+                    |r| r.get(0),
+                )
+                .map_err(sr_catalog::map_db_err)?;
+            Ok((wm, state, active))
+        })
+        .unwrap();
+    assert_eq!(wm, 0);
+    assert_eq!(state, "retired");
+    assert_eq!(active_id, new.id.to_bytes().to_vec());
 }
 
 #[test]

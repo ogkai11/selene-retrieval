@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::*;
 use sr_common::protocol::extract::DocKind;
 use sr_extract_client::{ActiveSandbox, ExtractPool, ExtractSource, SandboxMode};
@@ -86,4 +88,57 @@ fn seatbelt_round_trips() {
         "smoke-seatbelt",
         ActiveSandbox::Seatbelt,
     );
+}
+
+fn wait_no_workers(pool: &ExtractPool) {
+    let t = Instant::now();
+    while !pool.live_workers().is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "worker never went away"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(pool.leaked_workers().is_empty(), "its process is gone too");
+}
+
+/// No worker process before the first file, one for it, none after the idle time, and one again
+/// for the next file.
+#[test]
+fn workers_run_only_while_there_is_work() {
+    let (exe, dll) = stage("smoke-idle");
+    let prof = Profile::new("smoke-idle");
+    let mut cfg = config(&exe, &dll, SandboxMode::AppContainer, &prof.0);
+    cfg.idle_exit = Duration::from_millis(500);
+    let pool = ExtractPool::start(cfg).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(pool.stats().spawns, 0);
+    assert!(pool.spawned_workers().is_empty());
+    for files in 1..=2 {
+        let r = rt()
+            .block_on(pool.extract(ExtractSource::Bytes(b"text".to_vec()), DocKind::Text))
+            .unwrap();
+        assert_eq!(r.text, "text");
+        assert_eq!(pool.live_workers().len(), 1);
+        assert_eq!(pool.stats().spawns, files);
+        wait_no_workers(&pool);
+    }
+}
+
+/// An `Auto` pool learns at start whether the AppContainer works here (`reduced protection` in
+/// the status), without keeping a worker for it.
+#[cfg(windows)]
+#[test]
+fn auto_pool_probes_the_sandbox_once_at_start() {
+    let (exe, dll) = stage("smoke-probe");
+    let prof = Profile::new("smoke-probe");
+    let pool = ExtractPool::start(config(&exe, &dll, SandboxMode::Auto, &prof.0)).unwrap();
+    let t = Instant::now();
+    while pool.stats().spawns == 0 {
+        assert!(t.elapsed() < Duration::from_secs(20), "no start-up probe");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_no_workers(&pool);
+    assert_eq!(pool.stats().spawns, 1);
+    assert_eq!(pool.stats().sandbox, Some(ActiveSandbox::AppContainer));
 }
