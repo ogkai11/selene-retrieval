@@ -55,7 +55,7 @@ use sr_providers::{ChatMessage, ChatRequest, Effort, EgressCtx, LlmProvider, Rol
 use tokio_util::sync::CancellationToken;
 
 use grading::{Graded, Row};
-use protocol::{Claim, Decision, More, block, fence};
+use protocol::{Claim, Decision, More, ReadReport, block, fence};
 pub use protocol::{Lead, Missing, Plan, Question};
 
 // ---------------------------------------------------------------------------------------- the library
@@ -1394,8 +1394,25 @@ impl<'a> Work<'a> {
                     second,
                     texts,
                     pieces,
-                    found: Ok((claims, leads)),
+                    found:
+                        Ok(ReadReport {
+                            claims,
+                            leads,
+                            invalid_claims,
+                            invalid_leads,
+                        }),
                 }) => {
+                    if invalid_claims + invalid_leads > 0 {
+                        self.coverage.facts_refused += invalid_claims;
+                        let files = pieces
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<BTreeSet<_>>();
+                        self.coverage.index_notes.push(format!(
+                            "Incomplete reader reply for {}. Could not interpret {invalid_claims} fact(s) and {invalid_leads} follow-up(s).",
+                            files.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
                     for &i in &pile {
                         let key = self.read_key(i);
                         self.read.insert(key);
@@ -2279,7 +2296,7 @@ struct Report {
     second: bool,
     texts: HashMap<FileId, FileText>,
     pieces: Vec<Piece>,
-    found: Result<(Vec<Claim>, Vec<Lead>)>,
+    found: Result<ReadReport>,
 }
 
 async fn search_leads(lib: &dyn Library, leads: Vec<Lead>, origin: Origin) -> Step {
@@ -2300,12 +2317,11 @@ async fn read_pile(
     head: &str,
     pieces: &[Piece],
     texts: &HashMap<FileId, FileText>,
-) -> Result<(Vec<Claim>, Vec<Lead>)> {
+) -> Result<ReadReport> {
     // A single minified line can exceed a pile. Send every character with
     // the original line number, and only count the pile if all replies parse.
     let limit = desk.cfg.limits.read_part.max(1);
-    let mut claims = Vec::new();
-    let mut leads = Vec::new();
+    let mut report = ReadReport::default();
     let mut user = head.to_string();
     for (i, p) in pieces.iter().enumerate() {
         let t = texts
@@ -2321,9 +2337,7 @@ async fn read_pile(
                 let (start, tail) = remaining.split_at(end);
                 let part = format!("{n}|{start}\n");
                 user.push_str(&p.wrap(i + 1, &part));
-                let (c, l) = read_report(desk, user).await?;
-                claims.extend(c);
-                leads.extend(l);
+                report.extend(read_report(desk, user).await?);
                 user = head.to_string();
                 remaining = tail;
             }
@@ -2334,10 +2348,8 @@ async fn read_pile(
         }
         user.push_str(&p.wrap(i + 1, &body));
     }
-    let (c, l) = read_report(desk, user).await?;
-    claims.extend(c);
-    leads.extend(l);
-    Ok((claims, leads))
+    report.extend(read_report(desk, user).await?);
+    Ok(report)
 }
 
 impl Piece {
@@ -2357,7 +2369,7 @@ impl Piece {
     }
 }
 
-async fn read_report(desk: &Desk<'_>, mut user: String) -> Result<(Vec<Claim>, Vec<Lead>)> {
+async fn read_report(desk: &Desk<'_>, mut user: String) -> Result<ReadReport> {
     user.push_str("Reply with one JSON object.");
     let mut last = Error::new(ErrorCode::ProviderRequest).with_detail("unreadable report");
     for _ in 0..2 {

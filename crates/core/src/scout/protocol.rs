@@ -295,10 +295,27 @@ fn line_range(v: Option<&Value>) -> Option<(u32, u32)> {
     Some((a.min(b), a.max(b)))
 }
 
-pub(super) fn parse_read(text: &str) -> Option<(Vec<Claim>, Vec<Lead>)> {
+#[derive(Default)]
+pub(super) struct ReadReport {
+    pub claims: Vec<Claim>,
+    pub leads: Vec<Lead>,
+    pub invalid_claims: usize,
+    pub invalid_leads: usize,
+}
+
+impl ReadReport {
+    pub fn extend(&mut self, next: Self) {
+        self.claims.extend(next.claims);
+        self.leads.extend(next.leads);
+        self.invalid_claims += next.invalid_claims;
+        self.invalid_leads += next.invalid_leads;
+    }
+}
+
+pub(super) fn parse_read(text: &str) -> Option<ReadReport> {
     let v = extract_json(text)?;
     let facts = v.get("facts").and_then(Value::as_array)?;
-    let claims = facts
+    let claims: Vec<_> = facts
         .iter()
         .filter_map(|f| {
             let s = |k: &str| {
@@ -328,15 +345,36 @@ pub(super) fn parse_read(text: &str) -> Option<(Vec<Claim>, Vec<Lead>)> {
             })
         })
         .collect();
-    let leads = v
-        .get("leads")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|l| serde_json::from_value::<Lead>(l.clone()).ok())
-        .filter(|l| !l.look_for.trim().is_empty())
+    // Accept direct targets as well as targets with reasons. Retain valid
+    // siblings and surface malformed items instead of treating them as no gaps.
+    let entries = match v.get("leads") {
+        Some(Value::Array(items)) => items.as_slice(),
+        None | Some(Value::Null) => &[],
+        Some(item) => std::slice::from_ref(item),
+    };
+    let leads: Vec<_> = entries
+        .iter()
+        .filter_map(|item| {
+            let target = item
+                .as_str()
+                .or_else(|| item.get("look_for")?.as_str())?
+                .trim();
+            (!target.is_empty()).then(|| Lead {
+                look_for: target.to_string(),
+                why: item
+                    .get("why")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
         .collect();
-    Some((claims, leads))
+    Some(ReadReport {
+        invalid_claims: facts.len() - claims.len(),
+        invalid_leads: entries.len() - leads.len(),
+        claims,
+        leads,
+    })
 }
 
 /// Text between `<tag>` and its last `</tag>` (to the end when the reply was cut off).
@@ -630,12 +668,14 @@ mod tests {
 
     #[test]
     fn facts_without_words_are_not_facts() {
-        let (c, l) = parse_read(
+        let report = parse_read(
             r#"{"facts":[{"f":2,"l":"10-12","q":"exact words here","t":"It does X.","n":[1,3],"e":true},
                 {"f":"3","l":7,"q":"other words","t":"Y"},{"f":2,"l":"1","t":"no quote"}],
                 "leads":[{"look_for":"Pool::drain","why":"called here"},{"look_for":" "},{"why":"x"}]}"#,
         )
         .unwrap();
+        assert_eq!((report.invalid_claims, report.invalid_leads), (1, 2));
+        let (c, l) = (report.claims, report.leads);
         assert_eq!(c.len(), 2);
         assert_eq!(
             (c[0].file, c[0].lines, c[0].essential),

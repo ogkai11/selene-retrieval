@@ -1548,7 +1548,7 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
     m.plan = r#"{"needs":["entry point"]}"#.into();
     m.read = Box::new(|pile| {
         Ok(if pile.contains("entry point checks") {
-        r#"{"facts":[],"leads":[{"look_for":"1#OriginalRule"},{"look_for":"1#OriginalRule"},{"look_for":"main.txt#NextRule"},{"look_for":"1#absent"},{"look_for":"999#OriginalRule"}]}"#
+        r#"{"facts":[],"leads":["1#OriginalRule",{"look_for":"1#OriginalRule"},"main.txt#NextRule",{"why":"target missing"},{"look_for":"1#absent"},{"look_for":"999#OriginalRule"}]}"#
     } else {
         r#"{"facts":[],"leads":[]}"#
     }.into())
@@ -1578,6 +1578,12 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
             .index_notes
             .iter()
             .any(|n| n.contains("999#OriginalRule"))
+    );
+    assert!(
+        out.coverage
+            .index_notes
+            .iter()
+            .any(|n| n.contains("and 1 follow-up"))
     );
     assert!(!s.asked.lock().unwrap().iter().any(|q| q.contains('#')));
 }
