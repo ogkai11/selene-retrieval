@@ -103,8 +103,11 @@ impl<P> Resilient<P> {
     }
 
     /// Run `op` until it succeeds, fails non-retryably, runs out of retries or is cancelled.
+    /// `background`: nobody is waiting for this one (indexing), so a long `Retry-After` is waited
+    /// out; everybody else is told at once.
     pub async fn run<'a, T>(
         &'a self,
+        background: bool,
         cancel: &CancellationToken,
         mut op: impl FnMut(&'a P) -> BoxFuture<'a, Result<T>>,
     ) -> Result<T> {
@@ -122,7 +125,12 @@ impl<P> Resilient<P> {
             };
             match res {
                 Ok(v) => return Ok(v),
-                Err(e) if e.retryable && attempt < self.policy.max_retries => {
+                Err(e)
+                    if e.retryable
+                        && attempt < self.policy.max_retries
+                        && (background
+                            || e.retry_after.is_none_or(|d| d <= self.policy.max_delay)) =>
+                {
                     let wait = self.policy.wait(attempt, &e);
                     tracing::debug!(code = %e.code, attempt, ?wait, "provider call failed, retrying");
                     attempt += 1;
@@ -150,7 +158,9 @@ impl<P: EmbeddingProvider> EmbeddingProvider for Resilient<P> {
         texts: &'a [&'a str],
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>> {
-        Box::pin(self.run(cancel, move |p| p.embed_batch(kind, texts, cancel)))
+        Box::pin(self.run(kind == EmbedKind::Doc, cancel, move |p| {
+            p.embed_batch(kind, texts, cancel)
+        }))
     }
 }
 
@@ -164,7 +174,7 @@ impl<P: Reranker> Reranker for Resilient<P> {
         docs: &'a [&'a str],
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<f32>>> {
-        Box::pin(self.run(cancel, move |p| p.rerank(query, docs, cancel)))
+        Box::pin(self.run(false, cancel, move |p| p.rerank(query, docs, cancel)))
     }
 }
 
@@ -179,14 +189,14 @@ impl<P: LlmProvider> LlmProvider for Resilient<P> {
         &'a self,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<ModelInfo>>> {
-        Box::pin(self.run(cancel, move |p| p.list_models(cancel)))
+        Box::pin(self.run(false, cancel, move |p| p.list_models(cancel)))
     }
     fn chat<'a>(
         &'a self,
         req: &'a ChatRequest,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ChatResponse>> {
-        Box::pin(self.run(cancel, move |p| p.chat(req, cancel)))
+        Box::pin(self.run(false, cancel, move |p| p.chat(req, cancel)))
     }
     fn chat_stream<'a>(
         &'a self,
@@ -194,10 +204,10 @@ impl<P: LlmProvider> LlmProvider for Resilient<P> {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ChatStream>> {
         // Only establishing the stream is retried; items are passed through untouched.
-        Box::pin(self.run(cancel, move |p| p.chat_stream(req, cancel)))
+        Box::pin(self.run(false, cancel, move |p| p.chat_stream(req, cancel)))
     }
     fn validate_key<'a>(&'a self, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<()>> {
         // A rejected key is not retryable (ProviderAuth); transient network errors are.
-        Box::pin(self.run(cancel, move |p| p.validate_key(cancel)))
+        Box::pin(self.run(false, cancel, move |p| p.validate_key(cancel)))
     }
 }

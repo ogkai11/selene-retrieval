@@ -20,6 +20,7 @@
       "base_url_by_model": {},
       "default_model": "claude-sonnet-4-6",
       "utility_model": "claude-haiku-4-5-20251001",
+      "reader_model": "claude-haiku-5-5",
       "discovery": "registry",
       "validation": "models",
       "key_optional": false,
@@ -38,6 +39,7 @@
       "base_url_by_model": {},
       "default_model": "gpt-5.5",
       "utility_model": "gpt-5.4-mini-low",
+      "reader_model": "gpt-6-luna",
       "models": [
         {
           "id": "gpt-6-astra",
@@ -496,6 +498,7 @@
       "base_url_by_model": {},
       "default_model": "claude-sonnet-5-5",
       "utility_model": "claude-haiku-4-5-20251001",
+      "reader_model": "claude-haiku-5-5",
       "models": [
         {
           "id": "claude-fable-5-1",

@@ -51,6 +51,16 @@ pub const OUT_REL: &str = "crates/providers/data/selene-providers.json";
 /// Amendment 10.1). Every other policy row is enabled.
 const DISABLED: &[(&str, &str)] = &[("antigravity", "not_allowed_by_vendor")];
 
+/// SR's own choice (Amendment 19): the fast, cheap model that reads many files in parallel for
+/// thorough answers and prompts. Measured 2026-12-30 on 46 k tokens of this repository: Haiku 5.5 at low
+/// effort 11.8 s, every quoted fact found in the files. Providers without a row use their
+/// utility model, else the user's own model.
+const READERS: &[(&str, &str)] = &[
+    ("anthropic", "claude-haiku-5-5"),
+    ("claudecode", "claude-haiku-5-5"),
+    ("codex", "gpt-6-luna"),
+];
+
 /// Display order (intake): Claude, Codex first, then Kimi, DeepSeek, OpenRouter, then the rest in
 /// Selene's union order.
 const ORDER_FIRST: &[&str] = &["anthropic", "codex", "kimi", "deepseek", "openrouter"];
@@ -354,6 +364,9 @@ pub struct ProviderRow {
     pub default_model: Option<String>,
     /// Selene `UTILITY_MODELS[id]`.
     pub utility_model: Option<String>,
+    /// [`READERS`]: reads files in parallel (omitted when there is no row).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reader_model: Option<&'static str>,
     /// The model picker's list (CLI sign-in rows; omitted when empty).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelRow>,
@@ -770,6 +783,10 @@ pub fn build_manifest(reg: &Registry) -> Manifest {
                             .collect(),
                         default_model,
                         utility_model,
+                        reader_model: READERS
+                            .iter()
+                            .find(|(r, _)| *r == id.as_str())
+                            .map(|(_, m)| *m),
                         models,
                         discovery: p.discovery,
                         validation: (!off).then_some(p.validation),
@@ -801,6 +818,7 @@ pub fn build_manifest(reg: &Registry) -> Manifest {
                     base_url_by_model: BTreeMap::new(),
                     default_model,
                     utility_model,
+                    reader_model: None,
                     models: Vec::new(),
                     discovery: Discovery::Registry,
                     validation: None,

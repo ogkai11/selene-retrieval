@@ -23,7 +23,7 @@ use sr_common::Result;
 use sr_common::error::{Error, ErrorCode, Purpose};
 use tokio_util::sync::CancellationToken;
 
-use super::limiter::Limiter;
+use super::limiter::{BACKGROUND, Limiter, SOMEBODY_WAITS};
 use crate::privacy::{EgressCtx, EgressRecord, PrivacyGate};
 
 #[derive(Clone)]
@@ -127,7 +127,18 @@ impl Egress {
         if cancel.is_cancelled() {
             return Err(Error::new(ErrorCode::Cancelled));
         }
-        self.limiter.acquire(cancel).await?;
+        let patience = if purpose == Purpose::EmbedDoc {
+            BACKGROUND
+        } else {
+            SOMEBODY_WAITS
+        };
+        self.limiter
+            .acquire(patience, cancel)
+            .await
+            .map_err(|e| match e.code {
+                ErrorCode::RateLimited => e.with_provider(self.provider_name.clone()),
+                _ => e,
+            })?;
         // Consent may have been revoked while we waited for a slot.
         self.check(purpose)?;
         self.gate.audit_ctx(&EgressRecord {

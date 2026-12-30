@@ -199,6 +199,8 @@ pub fn consent_group(purpose: Purpose) -> &'static [Purpose] {
         Purpose::EmbedQuery => &[Purpose::EmbedQuery],
         Purpose::Rerank => &[Purpose::Rerank],
         Purpose::Enhance => &[Purpose::Enhance],
+        // Amendment 19: asked on its own, with its own wording (whole files, the file list).
+        Purpose::Survey => &[Purpose::Survey],
     }
 }
 

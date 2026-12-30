@@ -27,7 +27,7 @@
 //!   hooks and the per-user NSIS installer. See [`package`]. `cargo xtask sign <file>...`: signs
 //!   when credentials are configured, otherwise reports UNSIGNED. See [`sign`].
 //! * `cargo xtask package-mac [--no-build] [--no-dmg]`: the macOS app bundle (ad-hoc signed) and
-//!   disk image. See [`package_mac`].
+//!   disk image; on a Mac only. See `package_mac`.
 //!
 //! * `cargo xtask sync-providers [--check]`: regenerates `crates/providers/data/selene-providers.json`
 //!   from Selene's provider registry (read-only) plus our policy table; `--check` fails on drift
@@ -41,6 +41,7 @@ mod fetch;
 mod manifest;
 mod models;
 mod package;
+#[cfg(unix)]
 mod package_mac;
 mod pe;
 mod sign;
@@ -143,7 +144,10 @@ fn main() -> ExitCode {
         Some("fetch-webview2") => fetch::fetch_webview2_cmd(&args[1..]),
         Some("fetch-wix") => fetch::fetch_wix(&args[1..]),
         Some("package") => package::main(&args[1..]),
+        #[cfg(unix)]
         Some("package-mac") => package_mac::main(&args[1..]),
+        #[cfg(not(unix))]
+        Some("package-mac") => Err("package-mac runs on a Mac".into()),
         Some("sign") => sign::main(&args[1..]),
         Some("schema") => write_schema(args.get(1).map(String::as_str)),
         Some("eval") => eval::main(&args[1..]),

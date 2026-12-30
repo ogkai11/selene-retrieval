@@ -86,6 +86,9 @@ pub struct ProviderSpec {
     pub base_url_by_model: std::collections::BTreeMap<String, String>,
     pub default_model: Option<String>,
     pub utility_model: Option<String>,
+    /// The fast model that reads many files in parallel (Amendment 19); see [`Self::reader`].
+    #[serde(default)]
+    pub reader_model: Option<String>,
     /// The model picker's list, in Selene's order (the CLI sign-in rows: Selene's Claude Code /
     /// Codex lists, Amendment 11). Empty: the default and utility models are the hints.
     #[serde(default)]
@@ -101,6 +104,15 @@ pub struct ProviderSpec {
 }
 
 impl ProviderSpec {
+    /// The model for reading files in parallel: the row's reader, else its utility model, else
+    /// empty (= the model the user chose).
+    pub fn reader(&self) -> &str {
+        self.reader_model
+            .as_deref()
+            .or(self.utility_model.as_deref())
+            .unwrap_or_default()
+    }
+
     /// Base URL for `model` (Kimi `k3` uses another endpoint), with an optional user override
     /// (`network.base_url`, Advanced; or the wizard's local address for Ollama / vLLM).
     ///

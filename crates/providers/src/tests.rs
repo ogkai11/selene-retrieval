@@ -223,13 +223,35 @@ async fn resilient_does_not_retry_non_retryable_or_beyond_limit() {
 
 #[tokio::test(start_paused = true)]
 async fn resilient_wait_is_cancellable() {
-    let r = Arc::new(Resilient::new(flaky(5, ErrorCode::RateLimited, Some(600))));
+    let r = Arc::new(Resilient::new(flaky(5, ErrorCode::RateLimited, Some(20))));
     let tok = CancellationToken::new();
     let (r2, t2) = (r.clone(), tok.clone());
     let h = tokio::spawn(async move { r2.embed_batch(EmbedKind::Doc, &["a"], &t2).await });
     tokio::time::sleep(Duration::from_secs(1)).await;
     tok.cancel();
     assert_eq!(h.await.unwrap().unwrap_err().code, ErrorCode::Cancelled);
+}
+
+/// Asked to wait longer than we ever do: trying again early would only be refused again.
+#[tokio::test(start_paused = true)]
+async fn a_long_retry_after_is_returned_at_once() {
+    let r = Resilient::new(flaky(5, ErrorCode::RateLimited, Some(600)));
+    let t0 = tokio::time::Instant::now();
+    let c = CancellationToken::new();
+    let e = r
+        .embed_batch(EmbedKind::Query, &["a"], &c)
+        .await
+        .unwrap_err();
+    assert_eq!(e.retry_after, Some(Duration::from_secs(600)));
+    assert_eq!(tokio::time::Instant::now(), t0);
+    assert_eq!(r.inner().left.load(Ordering::Relaxed), 4, "one try");
+    // Nobody waits for indexing: it keeps its patience.
+    let _ = r.embed_batch(EmbedKind::Doc, &["a"], &c).await;
+    assert_eq!(
+        r.inner().left.load(Ordering::Relaxed),
+        0,
+        "1 try + 3 retries"
+    );
 }
 
 #[test]

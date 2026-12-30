@@ -41,12 +41,36 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// How long a model should think before it answers. A hint: providers that have no such control
+/// ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// The word both sign-in CLIs use (`claude --effort`, Codex `model_reasoning_effort`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// `None` = the model's own default.
+    #[serde(default)]
+    pub effort: Option<Effort>,
     /// Egress purpose, checked by the PrivacyGate and written to `egress_audit`.
     pub purpose: Purpose,
     /// Collection / client for the audit row (M3-P).

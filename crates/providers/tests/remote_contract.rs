@@ -156,6 +156,7 @@ fn req(model: &str, purpose: Purpose) -> ChatRequest {
         ],
         max_tokens: Some(64),
         temperature: None,
+        effort: None,
         purpose,
         egress: EgressCtx {
             collection_id: Some("01J0000000000000000000TEST".into()),

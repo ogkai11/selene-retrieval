@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use super::discover::CliPath;
 use super::process::{self, Running, WorkDir};
 use super::{CliKind, claude, codex, prompt, status};
-use crate::llm::{Caps, ChatRequest, ChatResponse, ChatStream, LlmProvider, ModelInfo};
+use crate::llm::{Caps, ChatRequest, ChatResponse, ChatStream, Effort, LlmProvider, ModelInfo};
 use crate::privacy::PrivacyGate;
 use crate::registry::ProviderSpec;
 use crate::remote::{Egress, Limiter, RemoteSettings};
@@ -55,6 +55,8 @@ pub struct CliLlm {
     /// Codex: run with the user's `config.toml` (after a refused run without it; module docs of
     /// `codex`).
     codex_user_config: Arc<AtomicBool>,
+    /// Claude: this installed version doesn't know `--effort`; run without it.
+    no_effort: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for CliLlm {
@@ -223,6 +225,7 @@ impl CliLlm {
             timeout,
             codex_locked: Arc::new(AtomicBool::new(false)),
             codex_user_config: Arc::new(AtomicBool::new(false)),
+            no_effort: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -274,13 +277,18 @@ impl CliLlm {
             ))
     }
 
-    fn args(&self, model: &str, user_config: bool) -> Result<(Vec<String>, Option<WorkDir>)> {
+    fn args(
+        &self,
+        model: &str,
+        user_config: bool,
+        effort: Option<Effort>,
+    ) -> Result<(Vec<String>, Option<WorkDir>)> {
         match self.kind {
-            CliKind::Claude => Ok((claude::chat_args(model), None)),
+            CliKind::Claude => Ok((claude::chat_args(model, effort), None)),
             CliKind::Codex => {
                 // `-C` must name the folder; the run's own cwd is another empty folder.
                 let d = WorkDir::new()?;
-                let a = codex::exec_args(model, &d.path().to_string_lossy(), user_config);
+                let a = codex::exec_args(model, &d.path().to_string_lossy(), user_config, effort);
                 Ok((a, Some(d)))
             }
         }
@@ -291,10 +299,12 @@ impl CliLlm {
         &self,
         model: &str,
         text: &str,
+        effort: Option<Effort>,
     ) -> Result<(Reader, Option<Item>, Option<WorkDir>)> {
         let mut user_config = self.codex_user_config.load(Ordering::Acquire);
         loop {
-            let (args, dir) = self.args(model, user_config)?;
+            let effort = effort.filter(|_| !self.no_effort.load(Ordering::Acquire));
+            let (args, dir) = self.args(model, user_config, effort)?;
             let run = Running::spawn(&self.exe, &args, text.to_string(), self.kind.label())?;
             let mut r = Reader {
                 kind: self.kind,
@@ -306,6 +316,14 @@ impl CliLlm {
             };
             match r.next().await {
                 Ok(first) => return Ok((r, first, dir)),
+                Err(e)
+                    if self.kind == CliKind::Claude
+                        && effort.is_some()
+                        && e.ctx.detail.as_deref().is_some_and(claude::effort_unknown) =>
+                {
+                    tracing::info!(target: "sr_providers::cli", "this Claude Code doesn't know --effort; running without it");
+                    self.no_effort.store(true, Ordering::Release);
+                }
                 Err(e)
                     if self.kind == CliKind::Codex
                         && !user_config
@@ -342,7 +360,7 @@ impl CliLlm {
                 &req.egress,
                 cancel,
                 || async {
-                    let (mut r, first, _dir) = self.open(&model, &text).await?;
+                    let (mut r, first, _dir) = self.open(&model, &text, req.effort).await?;
                     let mut out = String::new();
                     let mut usage = (None, None);
                     let mut item = first;
@@ -383,7 +401,7 @@ impl CliLlm {
                 self.kind.audit_host(),
                 &req.egress,
                 cancel,
-                || self.open(&model, &text),
+                || self.open(&model, &text, req.effort),
             )
             .await?;
         Ok(guard(

@@ -58,6 +58,12 @@ fn base_env(c: &mut Command) {
         // Plain output, and no self-update of the user's CLI in the middle of our run.
         .env("NO_COLOR", "1")
         .env("DISABLE_AUTOUPDATER", "1")
+        // Every run is one prompt and one reply. Left alone, Claude Code sends the whole prompt a
+        // second time to name the session, and writes it to a cache nobody reads again, at twice
+        // the price (measured, docs/09 §4).
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1")
+        .env("DISABLE_PROMPT_CACHING", "1")
         // Set when started from inside a Claude Code session; never ours.
         .env_remove("CLAUDECODE");
     #[cfg(windows)]
