@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The Prompt Enhancer is new.** It looks at every file in your folders, reads the ones that matter in full, and checks each fact word for word against the file. The prompt names every place with its lines, says what could not be found, and asks up to three questions when your answer would change the work. Answer them, ask for changes or edit the text, and it goes on from there; earlier versions stay.
+- **The Prompt Enhancer** writes a detailed version of your request in your own voice. The files and lines it found stay in a separate panel. Answer its questions, ask for changes or edit the prompt to keep going.
+- AI apps that write their own result can request checked facts and gaps directly with `context_answer` and `factsOnly: true`.
 - **Deeper answers work the same way**, in the app and for AI apps (`context_answer` with `thorough`). They return the places that matter, what was looked for and not found, and how many files were looked at.
 - Search and answers say what they can't see: a paused folder, files still waiting, files that can't be read, and file types that are left out.
 - Installer scripts, system descriptions and about 30 more text formats are searchable (`.nsi`, `.nsh`, `.iss`, `.wxs`, `.manifest`, `.plist`, `.service` and others). Existing folders pick them up by themselves after the update.
@@ -18,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Thorough answers and prompts start reading selected passages while the file list is still being graded. Local searches cover the request and each need. Claude uses Haiku 5.5 for grading and Sonnet 5.6 at low effort for reading. Sonnet costs more per read.
+- Progress counts files with passages already read. The survey waits for selected reads to finish and reports unread material if a reader fails.
 - **The background service uses far less memory.** On Windows it rests at about 110 MB instead of up to 5 GB with the large search model, and starts at 30 MB instead of 700 MB. The search model is loaded when something is searched or indexed and let go when it is idle, and the file reader starts only when there are files to read.
 - Claude sign-in runs use about half of your plan per request: Claude Code no longer sends each prompt a second time to name the session, and no longer pays for a cache that is never read.
 - A used-up AI plan is said at once, with the time left, instead of waiting for up to ten minutes.

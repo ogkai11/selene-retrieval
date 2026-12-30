@@ -46,6 +46,6 @@ pub mod files {
 
 /// Answers from the user's files: bounded, cancellable `read_file` loop, cited (M3-Q).
 pub mod answer;
-/// The survey: every file looked at, the relevant ones read in full, every fact checked
+/// The survey: every file looked at, selected passages read in full, every fact checked
 /// (Amendment 19). Thorough answers and the Prompt Enhancer.
 pub mod scout;
