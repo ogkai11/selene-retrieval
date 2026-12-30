@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed sign-in provider checks with Codex CLI 0.178. Codex now receives the same short writing instructions as Claude.
+- The survey now keeps distinct findings supported by the same quotation. Second readers check conditions and exceptions across the full cited range. Readers can supply follow-up targets as plain text, and malformed entries are now reported.
 - A bad file list reply could make thousands of passages look like failed reads. The survey now keeps valid picks, retries uncertain entries once and distinguishes incomplete list reviews from unread selections. A follow-up can no longer suppress an independent request for the same evidence.
 - Only one background service runs per user, also when several AI apps start at the same moment, when the service is just stopping, or when it is slow to start.
 - macOS: an AI app that connected in the instant the service started could be told that the connection is not safe.
