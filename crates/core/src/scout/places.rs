@@ -27,7 +27,10 @@ pub(super) fn expand(
             .trim()
             .trim_matches('`');
         if !answer {
-            if whole(alone).is_none() && !alone.eq_ignore_ascii_case(REST) {
+            let marker = alone.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"));
+            if whole(alone).is_none()
+                && !marker.is_some_and(|s| s.trim().eq_ignore_ascii_case("rest"))
+            {
                 out.push(inline(line, &by_n, &name, false));
             }
         } else if alone.eq_ignore_ascii_case(REST) {
@@ -145,21 +148,25 @@ fn inline(
     let mut rest = line;
     while let Some((before, after)) = rest.split_once("[[") {
         out.push_str(before);
-        if !answer
-            && let Some((inside, tail)) = after.split_once("]]")
-            && inside.trim().eq_ignore_ascii_case("rest")
-        {
-            rest = tail;
-            continue;
-        }
-        let found = after
-            .split_once("]]")
-            .and_then(|(inside, tail)| Some((numbers(inside)?, tail)));
-        let Some((numbers, tail)) = found else {
+        let found = after.split_once("]]").and_then(|(inside, tail)| {
+            if !answer && inside.trim().eq_ignore_ascii_case("rest") {
+                Some((BTreeSet::new(), tail))
+            } else {
+                Some((numbers(inside)?, tail))
+            }
+        });
+        let Some((numbers, mut tail)) = found else {
             out.push_str("[[");
             rest = after;
             continue;
         };
+        if !answer
+            && before.ends_with('`')
+            && let Some(after_tick) = tail.strip_prefix('`')
+        {
+            out.pop();
+            tail = after_tick;
+        }
         let places: Vec<String> = numbers
             .iter()
             .filter_map(|n| by_n.get(n))
@@ -175,7 +182,30 @@ fn inline(
         rest = tail;
     }
     out.push_str(rest);
-    out
+    if answer {
+        return out;
+    }
+    // A stray single citation after a word has no source table in a prompt.
+    // Leave code, array subscripts and Markdown links alone.
+    let mut prompt = String::new();
+    let mut tail = out.as_str();
+    while let Some((left, right)) = tail.split_once('[') {
+        prompt.push_str(left);
+        if left.ends_with(char::is_whitespace)
+            && prompt.matches('`').count().is_multiple_of(2)
+            && let Some((n, after)) = right.split_once(']')
+            && (after.is_empty() || after.starts_with([' ', '.', ',', '!', '?', ')']))
+            && let Some(f) = n.parse::<usize>().ok().and_then(|n| by_n.get(&n))
+        {
+            prompt.push_str(&format!("(`{}:{}`)", name(f), lines(f)));
+            tail = after;
+        } else {
+            prompt.push('[');
+            tail = right;
+        }
+    }
+    prompt.push_str(tail);
+    prompt
 }
 
 #[cfg(test)]
@@ -259,6 +289,16 @@ mod tests {
                 true
             ),
             "It opens [1], closes [2][3], rule [4].\n- `c.rs`: 10-20, 40-44"
+        );
+    }
+
+    #[test]
+    fn prompts_never_render_a_coverage_list() {
+        let f = facts();
+        let text = "Start in `[[1]]`.\n- [[2,3]]\n[[ rest ]]\nKeep `a [2]` and [1](url) [4].";
+        assert_eq!(
+            expand(text, &f, |f| f.rel_path.clone(), false),
+            "Start in `a.rs:3-9`.\nKeep `a [2]` and [1](url) (`b.md:1-2`)."
         );
     }
 
