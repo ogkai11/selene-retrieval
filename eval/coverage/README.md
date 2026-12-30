@@ -52,7 +52,13 @@ What this shows:
 
 `results.json` has all numbers with their intervals.
 
-**Changed since this run.** The prompt named about 200 of the 370 to 1,460 facts its survey had checked. It now ends with a compact list, file and lines only, of all the others. What a user or an agent gets today therefore lies between the two `survey` rows: as complete as `survey-facts`, and less precise than `external:survey`. The `prompt:survey` arm was not run again.
+**Changed since this run.** The app now keeps checked places in a separate panel. The prompt mentions individual paths in sentences when useful. AI clients can request the evidence directly with `context_answer(factsOnly: true)`. The results above predate these changes.
+
+## Comparing two saved surveys
+
+Use identical indexed content, permissions, provider settings and a saved question. Record the exact UTF-8 service question in `question.txt` and the full `structuredContent` object in `structured.json` in each run directory. Keep these files and the comparison output private because they can contain project text. Run the comparison offline with `python3 eval/coverage/compare_surveys.py <control-dir> <candidate-dir>`.
+
+The report compares token counts, gaps and numbered fact locations. A control location overlaps when a candidate fact touches any of its lines in the same file. The script also reports reader-marked essential locations separately. Two different facts can overlap, and a fact can be supported elsewhere. Check the evidence and both final prompts against requirements recorded before the trial. Only the benchmark above uses the judged gold set.
 
 ## How it works
 
