@@ -16,6 +16,7 @@ struct Models {
     sweep: Model,
     /// Reader's pile → report JSON.
     read: Model,
+    wait_for: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// The lead's replies, in order (the last one repeats).
     decide: Mutex<Vec<String>>,
     seen: Mutex<Vec<ChatRequest>>,
@@ -28,6 +29,7 @@ impl Models {
             paths: Box::new(|_| Ok(r#"{"inspect":[]}"#.into())),
             sweep: Box::new(|_| Ok(r#"{"must":[],"likely":[],"maybe":[]}"#.into())),
             read: Box::new(|_| Ok(r#"{"facts":[],"leads":[]}"#.into())),
+            wait_for: None,
             decide: Mutex::new(decide.iter().rev().map(|s| (*s).to_string()).collect()),
             seen: Mutex::new(Vec::new()),
         }
@@ -84,6 +86,11 @@ impl LlmProvider for Models {
             } else if system == protocol::SWEEP {
                 (self.sweep)(user)?
             } else if system == protocol::READ {
+                if let Some((needle, event)) = &self.wait_for
+                    && user.contains(needle)
+                {
+                    event.notified().await;
+                }
                 (self.read)(user)?
             } else {
                 let mut d = self.decide.lock().unwrap();
@@ -1479,4 +1486,39 @@ async fn a_limit_without_a_short_retry_stops_instead_of_publishing_an_incomplete
     assert!(is_final(
         &Error::new(ErrorCode::RateLimited).with_retry_after(600)
     ));
+}
+
+/// The outstanding search belongs to a follow-up, so an independent
+/// follow-up reader should be able to finish while that search is running.
+#[tokio::test]
+async fn verification_can_finish_while_an_unrelated_follow_up_is_waiting() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    m.wait_for = Some(("Up to date", ready.clone()));
+    m.read = Box::new(move |pile| {
+        Ok(if pile.contains("paused_at = now()") {
+        r#"{"facts":[],"leads":[{"look_for":"src/status.rs:2"},{"look_for":"docs/rules.md:2"}]}"#
+    } else if pile.contains("Plain words only.") {
+        r#"{"facts":[],"leads":[{"look_for":"fn add"}]}"#
+    } else {
+        if pile.contains("pub fn add()") {
+            assert!(pile.contains("Final verification"));
+            ready.notify_one();
+        }
+        r#"{"facts":[],"leads":[]}"#
+    }.into())
+    });
+    let mut c = cfg();
+    c.parallel = 4;
+    c.limits.read_part = 30;
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        run(&m, &c, ask("paused", Goal::Facts), &s),
+    )
+    .await
+    .expect("verification blocked on unrelated reader")
+    .unwrap();
+    assert_eq!(out.coverage.files_read, 4);
+    assert!(out.coverage.not_read.is_empty());
 }

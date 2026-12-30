@@ -500,6 +500,16 @@ struct Spot {
     part: usize,
 }
 
+/// Group passages by the work the reader may initiate. Earlier routes
+/// take precedence if a passage is reached more than once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    #[default]
+    Initial,
+    Follow,
+    Verify,
+}
+
 /// How strongly a part was asked for.
 #[derive(Debug, Clone, Default)]
 struct Claimed {
@@ -509,9 +519,7 @@ struct Claimed {
     rank: Option<usize>,
     /// Independent searches and terms that found it.
     routes: u32,
-    /// A reader's suggestion is the only route here. An independent grade
-    /// or search must not lose its own chance to follow a lead.
-    via_lead_only: bool,
+    origin: Origin,
     /// What a reader or the lead hopes to find there.
     why: Vec<String>,
 }
@@ -1123,7 +1131,7 @@ impl<'a> Work<'a> {
             }
             for i in selected {
                 let c = self.claimed.entry(i).or_default();
-                c.via_lead_only = false;
+                c.origin = Origin::Initial;
                 c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
             }
         }
@@ -1216,7 +1224,8 @@ impl<'a> Work<'a> {
         let parallel = desk.cfg.parallel.max(1);
         let mut taken: HashSet<usize> = HashSet::new();
         let mut deferred = Vec::new();
-        let mut finishing = false;
+        let mut unresolved = Vec::new();
+        let mut initial_readers = 0usize;
         // Parts with essential facts, and how many: where a second look pays most.
         let mut essential: BTreeMap<usize, usize> = BTreeMap::new();
         let mut files: HashSet<FileId> = self.read.iter().map(|k| k.0).collect();
@@ -1224,6 +1233,23 @@ impl<'a> Work<'a> {
         let mut readers = 0;
         let mut running: FuturesUnordered<BoxFuture<'a, Step>> = FuturesUnordered::new();
         loop {
+            // Once every independent nomination has had first choice of
+            // searches, verify outstanding requests alongside other reads.
+            if !deferred.is_empty()
+                && initial_readers == 0
+                && sweep.running.is_empty()
+                && sweep.waiting.is_empty()
+                && !self.claimed.iter().any(|(i, c)| {
+                    c.origin == Origin::Initial
+                        && !taken.contains(i)
+                        && !self.read.contains(&self.read_key(*i))
+                })
+            {
+                let fresh = self.new_leads(std::mem::take(&mut deferred), Origin::Verify);
+                if !fresh.is_empty() {
+                    running.push(Box::pin(search_leads(lib, fresh, Origin::Verify)));
+                }
+            }
             sweep.fill((parallel - readers).min(parallel / 2));
             while readers + sweep.running.len() < parallel {
                 let mut pile = self.next_pile(self.open_parts(&taken));
@@ -1251,7 +1277,11 @@ impl<'a> Work<'a> {
                 }
                 taken.extend(&pile);
                 let mut head = self.pile_head(&head, look_for, &pile);
-                if finishing {
+                let origin = self.claimed[&pile[0]].origin;
+                if origin == Origin::Initial && !second {
+                    initial_readers += 1;
+                }
+                if origin == Origin::Verify {
                     head.push_str("Final verification. Report evidence from these passages only. Return an empty leads array.\n");
                 }
                 if second {
@@ -1280,6 +1310,7 @@ impl<'a> Work<'a> {
                         Err(e) => (HashMap::new(), Err(e)),
                     };
                     Step::Report(Report {
+                        origin,
                         pile,
                         second,
                         texts,
@@ -1294,29 +1325,22 @@ impl<'a> Work<'a> {
                     continue;
                 }
                 Some(step) = running.next(), if !running.is_empty() => step,
-                else => {
-                    if finishing || deferred.is_empty() {
-                        break;
-                    }
-                    // All original selections have now had a chance to identify
-                    // these leads. Finish unresolved requests together exactly once.
-                    finishing = true;
-                    let fresh = self.new_leads(std::mem::take(&mut deferred));
-                    if fresh.is_empty() {
-                        // Direct requests may already have queued new passages.
-                        continue;
-                    }
-                    search_leads(lib, fresh).await
-                },
+                else => break,
             };
+            if let Step::Report(r) = &step {
+                readers -= 1;
+                if r.origin == Origin::Initial && !r.second {
+                    initial_readers -= 1;
+                }
+            }
             match step {
                 Step::Report(Report {
+                    origin,
                     pile,
                     second,
                     texts,
                     found: Ok((claims, leads)),
                 }) => {
-                    readers -= 1;
                     for &i in &pile {
                         let key = self.read_key(i);
                         self.read.insert(key);
@@ -1334,13 +1358,21 @@ impl<'a> Work<'a> {
                     let leads = self.file_lookups(&pile, &texts, leads);
                     // Keep independent first looks ahead of follow-ups. Nothing
                     // suggested in final verification can start another wave.
-                    if finishing || second || pile.iter().all(|i| self.claimed[i].via_lead_only) {
+                    if origin == Origin::Verify {
+                        unresolved.extend(leads);
+                        continue;
+                    }
+                    if second
+                        || pile
+                            .iter()
+                            .all(|i| self.claimed[i].origin != Origin::Initial)
+                    {
                         deferred.extend(leads);
                         continue;
                     }
-                    let fresh = self.new_leads(leads);
+                    let fresh = self.new_leads(leads, Origin::Follow);
                     if !fresh.is_empty() {
-                        running.push(Box::pin(search_leads(lib, fresh)));
+                        running.push(Box::pin(search_leads(lib, fresh, Origin::Follow)));
                     }
                 }
                 Step::Report(Report {
@@ -1349,7 +1381,6 @@ impl<'a> Work<'a> {
                     found: Err(e),
                     ..
                 }) => {
-                    readers -= 1;
                     if is_final(&e) {
                         return Err(e);
                     }
@@ -1363,12 +1394,12 @@ impl<'a> Work<'a> {
                         first_error.get_or_insert(e);
                     }
                 }
-                Step::Found(found) => {
+                Step::Found(origin, found) => {
                     for (lead, hits) in found {
                         match hits {
                             Ok(hits) => {
                                 self.coverage.searches += 1;
-                                self.follow(&lead, &hits);
+                                self.follow(&lead, &hits, origin);
                             }
                             Err(e) if is_final(&e) => return Err(e),
                             Err(_) => {
@@ -1376,7 +1407,7 @@ impl<'a> Work<'a> {
                                     .index_notes
                                     .push(format!("Lead search failed for “{}”.", lead.look_for));
                                 if !self.find_parts(&lead.look_for).is_empty() {
-                                    self.follow(&lead, &[]);
+                                    self.follow(&lead, &[], origin);
                                 }
                             }
                         }
@@ -1395,7 +1426,7 @@ impl<'a> Work<'a> {
             self.coverage.files_considered =
                 self.coverage.files_considered.saturating_sub(failed.len());
         }
-        self.record_unfollowed(deferred);
+        self.record_unfollowed(unresolved);
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
         not_read.retain(|i| !self.read.contains(&self.read_key(*i)));
@@ -1438,19 +1469,15 @@ impl<'a> Work<'a> {
             return Vec::new();
         };
         let tier = self.claimed[&first].tier();
-        let follow_up = self.claimed[&first].via_lead_only;
+        let origin = self.claimed[&first].origin;
         // A grader and search can each find a different part of one
         // definition. Give the same reader both, even across priorities.
         let files: HashSet<_> = open
             .iter()
-            .filter(|&i| {
-                self.claimed[i].tier() == tier && self.claimed[i].via_lead_only == follow_up
-            })
+            .filter(|&i| self.claimed[i].tier() == tier && self.claimed[i].origin == origin)
             .map(|&i| self.map[i].card)
             .collect();
-        open.retain(|i| {
-            self.claimed[i].via_lead_only == follow_up && files.contains(&self.map[*i].card)
-        });
+        open.retain(|i| self.claimed[i].origin == origin && files.contains(&self.map[*i].card));
         open.sort_by_key(|i| i.abs_diff(first));
         let (mut used, mut pile) = (0, Vec::new());
         for i in open {
@@ -1553,7 +1580,7 @@ impl<'a> Work<'a> {
     }
 
     /// A named location can be resolved directly, even after the search allowance.
-    fn new_leads(&mut self, leads: Vec<Lead>) -> Vec<Lead> {
+    fn new_leads(&mut self, leads: Vec<Lead>, origin: Origin) -> Vec<Lead> {
         let mut fresh = Vec::new();
         for l in leads {
             if self.leads.iter().any(|x| x.look_for == l.look_for) {
@@ -1563,7 +1590,7 @@ impl<'a> Work<'a> {
             if (Self::has_lines(&l.look_for) || self.lead_searches >= LEADS)
                 && !self.find_parts(&l.look_for).is_empty()
             {
-                self.follow(&l, &[]);
+                self.follow(&l, &[], origin);
             } else if self.lead_searches < LEADS {
                 self.lead_searches += 1;
                 fresh.push(l);
@@ -1582,7 +1609,7 @@ impl<'a> Work<'a> {
     }
 
     /// The places a lead points to are wanted now, with the reader's reason.
-    fn follow(&mut self, lead: &Lead, hits: &[Found]) {
+    fn follow(&mut self, lead: &Lead, hits: &[Found], origin: Origin) {
         let direct = self.find_parts(&lead.look_for);
         let mut at = BTreeSet::new();
         if Self::has_lines(&lead.look_for) {
@@ -1605,9 +1632,10 @@ impl<'a> Work<'a> {
         }
         for i in at {
             let c = self.claimed.entry(i).or_insert_with(|| Claimed {
-                via_lead_only: true,
+                origin,
                 ..Claimed::default()
             });
+            c.origin = c.origin.min(origin);
             c.grade = Some(c.grade.map_or(1, |g| g.min(1)));
             c.why.push(format!("- {}: {}", lead.look_for, lead.why));
         }
@@ -2140,11 +2168,12 @@ struct Piece {
 /// What comes back while the readers are at work.
 enum Step {
     Report(Report),
-    Found(Vec<(Lead, Result<Vec<Found>>)>),
+    Found(Origin, Vec<(Lead, Result<Vec<Found>>)>),
 }
 
 /// One reader's report.
 struct Report {
+    origin: Origin,
     pile: Vec<usize>,
     /// Somebody read these parts before.
     second: bool,
@@ -2152,7 +2181,7 @@ struct Report {
     found: Result<(Vec<Claim>, Vec<Lead>)>,
 }
 
-async fn search_leads(lib: &dyn Library, leads: Vec<Lead>) -> Step {
+async fn search_leads(lib: &dyn Library, leads: Vec<Lead>, origin: Origin) -> Step {
     let found = stream::iter(leads)
         .map(|lead| async move {
             let hits = lib.search(&lead.look_for, LEAD_HITS).await;
@@ -2161,7 +2190,7 @@ async fn search_leads(lib: &dyn Library, leads: Vec<Lead>) -> Step {
         .buffered(4)
         .collect()
         .await;
-    Step::Found(found)
+    Step::Found(origin, found)
 }
 
 /// One reader's report on its pile.
