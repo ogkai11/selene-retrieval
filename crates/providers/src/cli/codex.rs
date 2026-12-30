@@ -47,6 +47,7 @@ pub const TOOL_FEATURES: &[&str] = &[
     "computer_use",
     "image_generation",
     "view_image",
+    "apply_patch_freeform",
     "multi_agent",
     "multi_agent_v2",
     "code_mode",
@@ -78,8 +79,8 @@ pub fn overrides() -> Vec<String> {
         c(format!("features.{f}=false"));
     }
     c("mcp_servers={}".into());
-    c("include_apply_patch_tool=false".into());
-    c("include_view_image_tool=false".into());
+    // Codex 0.178 rejects the old top-level include_*_tool overrides.
+    // Both feature switches above apply to the lock probe and the actual call.
     c("tools.web_search=false".into());
     c("web_search=disabled".into());
     c("project_doc_max_bytes=0".into());
@@ -337,6 +338,19 @@ mod tests {
         let u = exec_args("gpt-5.4", "C:\\T", true, None);
         assert!(!u.iter().any(|x| x == "--ignore-user-config"));
         assert!(!u.iter().any(|x| x.starts_with("model_reasoning_effort")));
+    }
+
+    #[test]
+    fn feature_probe_and_execution_use_the_same_compatible_overrides() {
+        let probe = features_args();
+        let run = exec_args("gpt-6.3-astra-medium", "/empty", false, Some(Effort::Low));
+        assert!(run.starts_with(&probe[..probe.len() - 2]));
+        for key in ["shell_tool", "view_image", "apply_patch_freeform"] {
+            assert!(probe.contains(&format!("features.{key}=false")));
+        }
+        assert!(!run.iter().any(|a| a.starts_with("include_")));
+        assert!(run.contains(&"gpt-6.3-astra".to_owned()));
+        assert!(run.contains(&"model_reasoning_effort=medium".to_owned()));
     }
 
     #[test]
