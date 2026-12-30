@@ -1265,3 +1265,36 @@ async fn a_bad_location_retries_only_its_row_even_when_the_path_was_abbreviated(
     assert_eq!(out.looked_at[0].grade, Some(0));
     assert!(out.coverage.not_read.is_empty());
 }
+
+#[tokio::test]
+async fn an_early_follow_up_cannot_consume_a_later_independent_request() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    // With one slot the search hit and its follow-up finish before the grader.
+    // The grader's independent nomination then asks for the same definition.
+    m.sweep = Box::new(|_| Ok(r#"{"must":[1]}"#.into()));
+    m.read = Box::new(|pile| {
+        Ok(if pile.contains("path=\"src/pause.rs\"") {
+            r#"{"facts":[],"leads":[{"look_for":"src/status.rs:2","why":"the display"}]}"#
+        } else if pile.contains("path=\"src/unrelated.rs\"") {
+            r#"{"facts":[],"leads":[]}"#
+        } else {
+            r#"{"facts":[],"leads":[{"look_for":"fn add","why":"the helper"}]}"#
+        }
+        .into())
+    });
+    let mut c = cfg();
+    c.parallel = 1;
+    let out = run(&m, &c, ask("paused", Goal::Facts), &s).await.unwrap();
+    assert_eq!(out.coverage.files_read, 4);
+    assert!(out.coverage.index_notes.is_empty());
+    assert_eq!(
+        s.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| *q == "fn add")
+            .count(),
+        1
+    );
+}

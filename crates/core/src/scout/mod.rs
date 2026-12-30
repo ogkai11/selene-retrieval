@@ -499,6 +499,9 @@ struct Claimed {
     rank: Option<usize>,
     /// Independent searches and terms that found it.
     routes: u32,
+    /// A reader's suggestion is the only route here. An independent grade
+    /// or search must not lose its own chance to follow a lead.
+    via_lead_only: bool,
     /// What a reader or the lead hopes to find there.
     why: Vec<String>,
 }
@@ -1073,6 +1076,7 @@ impl<'a> Work<'a> {
             }
             for i in selected {
                 let c = self.claimed.entry(i).or_default();
+                c.via_lead_only = false;
                 c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
             }
         }
@@ -1164,7 +1168,7 @@ impl<'a> Work<'a> {
         let head = self.reader_head();
         let parallel = desk.cfg.parallel.max(1);
         let mut taken: HashSet<usize> = HashSet::new();
-        let mut unresolved = BTreeSet::new();
+        let mut deferred = Vec::new();
         // Parts with essential facts, and how many: where a second look pays most.
         let mut essential: BTreeMap<usize, usize> = BTreeMap::new();
         let mut files: HashSet<FileId> = self.read.iter().map(|k| k.0).collect();
@@ -1265,8 +1269,13 @@ impl<'a> Work<'a> {
                     }
                     // Readers may open necessary definitions one hop away.
                     // Reports from those follow-ups and second looks are terminal.
-                    let explore = !second && pile.iter().any(|i| self.claimed[i].why.is_empty());
-                    let fresh = self.new_leads(leads, explore, &mut unresolved);
+                    if second || pile.iter().all(|i| self.claimed[i].via_lead_only) {
+                        // A later first look may name the same lead. Give it priority
+                        // before recording any remaining suggestions as unverified.
+                        deferred.extend(leads);
+                        continue;
+                    }
+                    let fresh = self.new_leads(leads);
                     if !fresh.is_empty() {
                         running.push(Box::pin(async move {
                             let mut found = Vec::with_capacity(fresh.len());
@@ -1330,7 +1339,7 @@ impl<'a> Work<'a> {
             self.coverage.files_considered =
                 self.coverage.files_considered.saturating_sub(failed.len());
         }
-        self.not_read.extend(unresolved);
+        self.record_unfollowed(deferred);
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
         not_read.retain(|i| !self.read.contains(&self.read_key(*i)));
@@ -1373,9 +1382,9 @@ impl<'a> Work<'a> {
             return Vec::new();
         };
         let tier = self.claimed[&first].tier();
-        let follow_up = !self.claimed[&first].why.is_empty();
+        let follow_up = self.claimed[&first].via_lead_only;
         open.retain(|i| {
-            self.claimed[i].tier() == tier && self.claimed[i].why.is_empty() != follow_up
+            self.claimed[i].tier() == tier && self.claimed[i].via_lead_only == follow_up
         });
         open.sort_by_key(|i| i.abs_diff(first));
         let (mut used, mut pile) = (0, Vec::new());
@@ -1391,44 +1400,50 @@ impl<'a> Work<'a> {
         pile
     }
 
+    /// Only after all initial reads are complete can we tell which suggestions
+    /// from second looks or follow-ups were not independently requested.
+    fn record_unfollowed(&mut self, deferred: Vec<Lead>) {
+        for lead in deferred {
+            if self.leads.iter().any(|x| x.look_for == lead.look_for) {
+                continue;
+            }
+            let direct = self.find_parts(&lead.look_for);
+            let requested = if Self::has_lines(&lead.look_for) {
+                direct
+            } else {
+                self.best_passage(direct)
+            };
+            if requested.is_empty() {
+                self.coverage.index_notes.push(format!(
+                    "Unverified follow-up: {} ({}).",
+                    lead.look_for, lead.why
+                ));
+            } else {
+                self.not_read.extend(requested);
+            }
+            self.leads.push(lead);
+        }
+    }
+
     /// A named location can be resolved directly, even after the search allowance.
-    fn new_leads(
-        &mut self,
-        leads: Vec<Lead>,
-        explore: bool,
-        unresolved: &mut BTreeSet<usize>,
-    ) -> Vec<Lead> {
+    fn new_leads(&mut self, leads: Vec<Lead>) -> Vec<Lead> {
         let mut fresh = Vec::new();
         for l in leads {
-            if !self.leads.iter().any(|x| x.look_for == l.look_for) {
-                self.leads.push(l.clone());
-                let named = Self::has_lines(&l.look_for);
-                if !explore {
-                    let direct = self.find_parts(&l.look_for);
-                    let requested = if named {
-                        direct
-                    } else {
-                        self.best_passage(direct)
-                    };
-                    if requested.is_empty() {
-                        self.coverage
-                            .index_notes
-                            .push(format!("Unverified follow-up: {} ({}).", l.look_for, l.why));
-                    } else {
-                        unresolved.extend(requested);
-                    }
-                } else if (named || self.lead_searches >= LEADS)
-                    && !self.find_parts(&l.look_for).is_empty()
-                {
-                    self.follow(&l, &[]);
-                } else if self.lead_searches < LEADS {
-                    self.lead_searches += 1;
-                    fresh.push(l);
-                } else {
-                    self.coverage
-                        .index_notes
-                        .push(format!("Lead not searched: {}", l.look_for));
-                }
+            if self.leads.iter().any(|x| x.look_for == l.look_for) {
+                continue;
+            }
+            self.leads.push(l.clone());
+            if (Self::has_lines(&l.look_for) || self.lead_searches >= LEADS)
+                && !self.find_parts(&l.look_for).is_empty()
+            {
+                self.follow(&l, &[]);
+            } else if self.lead_searches < LEADS {
+                self.lead_searches += 1;
+                fresh.push(l);
+            } else {
+                self.coverage
+                    .index_notes
+                    .push(format!("Lead not searched: {}", l.look_for));
             }
         }
         fresh
@@ -1441,7 +1456,6 @@ impl<'a> Work<'a> {
 
     /// The places a lead points to are wanted now, with the reader's reason.
     fn follow(&mut self, lead: &Lead, hits: &[Found]) {
-        self.note_found(hits);
         let direct = self.find_parts(&lead.look_for);
         let mut at = BTreeSet::new();
         if Self::has_lines(&lead.look_for) {
@@ -1463,10 +1477,14 @@ impl<'a> Work<'a> {
             ));
         }
         for i in at {
-            let c = self.claimed.entry(i).or_default();
+            let c = self.claimed.entry(i).or_insert_with(|| Claimed {
+                via_lead_only: true,
+                ..Claimed::default()
+            });
             c.grade = Some(c.grade.map_or(1, |g| g.min(1)));
             c.why.push(format!("- {}: {}", lead.look_for, lead.why));
         }
+        self.note_found(hits);
     }
 
     fn piece(&self, i: usize) -> Piece {
