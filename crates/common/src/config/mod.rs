@@ -345,6 +345,12 @@ pub struct Provider {
     /// Model used for answers (picked automatically when empty).
     #[schemars(extend("x-tier" = "basic", "x-section" = "providers", "x-restart" = false))]
     pub default_model: Option<String>,
+    /// Optional model for reviewing the file list in thorough surveys.
+    #[schemars(extend("x-tier" = "advanced", "x-section" = "providers", "x-restart" = false))]
+    pub sweep_model: Option<String>,
+    /// Optional model for reading selected passages in thorough surveys.
+    #[schemars(extend("x-tier" = "advanced", "x-section" = "providers", "x-restart" = false))]
+    pub reader_model: Option<String>,
     /// Model used for cloud search (`search_model = cloud:<provider>`). Empty = the provider's
     /// default embedding model (M3-P).
     #[schemars(extend("x-tier" = "advanced", "x-section" = "providers", "x-restart" = false, "x-requires" = "provider"))]
@@ -352,6 +358,30 @@ pub struct Provider {
     #[serde(flatten)]
     #[schemars(skip)]
     pub extra: Extra,
+}
+
+impl Provider {
+    /// Answer and survey selections are scoped to the active provider.
+    pub fn select(&mut self, provider: Option<String>) {
+        if self.provider != provider {
+            self.default_model = None;
+            self.sweep_model = None;
+            self.reader_model = None;
+            self.provider = provider;
+        }
+    }
+
+    /// Older builds could carry a model across a provider switch (R44). Reject
+    /// known crossovers without rejecting an unlisted or newly released model.
+    pub fn accepts_model(&self, model: &str) -> bool {
+        match self.provider.as_deref() {
+            Some(crate::api::CODEX_SIGNIN_PROVIDER) => !model.starts_with("claude-"),
+            Some(crate::api::CLAUDE_SIGNIN_PROVIDER) => {
+                !model.starts_with("gpt-") && !model.starts_with("codex-")
+            }
+            _ => true,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -732,6 +762,33 @@ impl Settings {
             provider.provider,
             S::Providers,
             "not a provider id"
+        );
+        reset_if!(
+            self.provider
+                .default_model
+                .as_deref()
+                .is_some_and(|m| !self.provider.accepts_model(m)),
+            provider.default_model,
+            S::Providers,
+            "answer model belongs to a different provider"
+        );
+        reset_if!(
+            self.provider
+                .sweep_model
+                .as_deref()
+                .is_some_and(|m| !self.provider.accepts_model(m)),
+            provider.sweep_model,
+            S::Providers,
+            "file list model belongs to a different provider"
+        );
+        reset_if!(
+            self.provider
+                .reader_model
+                .as_deref()
+                .is_some_and(|m| !self.provider.accepts_model(m)),
+            provider.reader_model,
+            S::Providers,
+            "passage model belongs to a different provider"
         );
 
         opt_range!(indexing.chunk_size, 64, 8192, S::Indexing);

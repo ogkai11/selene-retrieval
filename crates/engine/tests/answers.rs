@@ -113,6 +113,163 @@ fn noop() -> sr_engine::answers::Report {
     Arc::new(|_| {})
 }
 
+#[cfg(feature = "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_check_refreshes_the_picker_without_a_prompt() {
+    let t = tmp();
+    let data = t.path().join("cli");
+    let mut cfg = config(&data, ExtractSetup::Disabled);
+    cfg.secrets = Some(Arc::new(MemorySecretStore::new()));
+    let e = Engine::start(cfg).await.unwrap();
+    let cli = t
+        .path()
+        .join(if cfg!(windows) { "codex.cmd" } else { "codex" });
+    #[cfg(windows)]
+    std::fs::write(&cli, "@echo off\r\nif \"%1\"==\"--version\" (echo codex-cli 0.178.0& exit /b 0)\r\nif \"%1\"==\"login\" (echo Logged in using ChatGPT& exit /b 0)\r\nif \"%1 %2\"==\"debug models\" (type \"%~dp0models.json\"& exit /b 0)\r\nexit /b 1\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+case "$1 $2" in
+  "--version ") echo codex-cli 0.178.0 ;;
+  "login status") echo Logged in using ChatGPT ;;
+  "debug models") cat "$(dirname "$0")/models.json" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if sr_providers::cli::discover::accept(&cli).is_none() {
+            eprintln!("Shared temporary directory. CLI trust checks require a private path.");
+            e.drain().await;
+            return;
+        }
+    }
+    e.set_cli_path("codex", Some(cli));
+    let file = t.path().join("models.json");
+    std::fs::write(&file, json!({"models":[
+        {"slug":"gpt-next","visibility":"list","display_name":"GPT Next",
+         "supported_reasoning_levels":[{"effort":"medium"}],"base_instructions":"x".repeat(300_000)},
+        {"slug":"hidden","visibility":"hide"}
+    ]}).to_string()).unwrap();
+    let result = e
+        .rpc("providers.save", json!({"provider":"codex", "check":true}))
+        .await
+        .unwrap();
+    let st = &result["status"];
+    assert_eq!(st["models_are_hints"], false, "{st}");
+    assert_eq!(st["models"].as_array().unwrap().len(), 2);
+    assert_eq!(st["models"][1]["id"], "gpt-next-medium");
+    assert_eq!(st["default_model"], "gpt-next");
+    assert_eq!(st["default_reader_model"], "gpt-next");
+    assert_eq!(st["default_sweep_model"], "gpt-next");
+    assert!(
+        e.rpc(
+            "providers.set_model",
+            json!({"role":"reader","model":"claude-opus-5-6"})
+        )
+        .await
+        .is_err()
+    );
+    std::fs::write(&file, "old CLI without a model catalog").unwrap();
+    let result = e.rpc("providers.check", json!({})).await.unwrap();
+    assert_eq!(result["status"]["models_are_hints"], true);
+    assert_eq!(result["status"]["default_model"], "gpt-6.3-astra-medium");
+    assert_eq!(result["status"]["default_reader_model"], "gpt-6-luna-low");
+    e.drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn survey_model_choices_are_independent_and_scoped_to_the_active_provider() {
+    let t = tmp();
+    let data = t.path().join("roles");
+    let id = provider_id();
+    let open = || {
+        let mut cfg = config(&data, ExtractSetup::Disabled);
+        cfg.secrets = Some(Arc::new(MemorySecretStore::new()));
+        cfg.llm = Some(LlmOverride {
+            provider_id: id.clone(),
+            display_name: "Test provider".into(),
+            llm: FakeLlm::new(&[]),
+        });
+        Engine::start(cfg)
+    };
+    let e = open().await.unwrap();
+    let save = json!({"provider":id, "check":false});
+    e.rpc("providers.save", save.clone()).await.unwrap();
+    // Legacy clients omitted both the role and provider.
+    e.rpc("providers.set_model", json!({"model":"main"}))
+        .await
+        .unwrap();
+    for (role, model) in [("sweep", "map"), ("reader", "read")] {
+        e.rpc(
+            "providers.set_model",
+            json!({"provider":id,"role":role,"model":model}),
+        )
+        .await
+        .unwrap();
+    }
+    e.rpc("providers.save", save).await.unwrap();
+    let slot = e.llm_slot().unwrap();
+    assert_eq!(
+        (
+            slot.model.as_str(),
+            slot.sweeper.as_str(),
+            slot.reader.as_str()
+        ),
+        ("main", "map", "read")
+    );
+    e.drain().await;
+    drop(e);
+
+    let e = open().await.unwrap();
+    let st = e.providers_status();
+    assert_eq!(st.model.as_deref(), Some("main"));
+    assert_eq!(st.sweep_model.as_deref(), Some("map"));
+    assert_eq!(st.reader_model.as_deref(), Some("read"));
+    e.rpc(
+        "providers.set_model",
+        json!({"provider":id,"role":"reader","model":null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(e.providers_status().reader_model, None);
+    assert_eq!(e.llm_slot().unwrap().sweeper, "map");
+    let other = if id == "anthropic" {
+        "openrouter"
+    } else {
+        "anthropic"
+    };
+    let switch = e
+        .rpc("providers.save", json!({"provider":other,"check":false}))
+        .await
+        .unwrap();
+    for key in ["model", "sweep_model", "reader_model"] {
+        assert!(switch["status"][key].is_null());
+    }
+    assert!(
+        e.rpc(
+            "providers.set_model",
+            json!({"provider":id,"role":"sweep","model":"late"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        e.rpc(
+            "providers.set_model",
+            json!({"provider":other,"role":"typo","model":"wrong"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(e.providers_status().sweep_model.is_none());
+    e.drain().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_lifecycle_tool_flags_consent_and_scoped_answers() {
     let t = tmp();

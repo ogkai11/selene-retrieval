@@ -2,6 +2,35 @@ use super::*;
 use crate::error::{ErrorCode, SuggestedAction};
 
 #[test]
+fn model_choices_belong_to_the_selected_provider() {
+    let (mut s, issues, _) = from_toml_str(
+        r#"
+        [provider]
+        provider = "codex"
+        default_model = "claude-opus-5-6"
+        sweep_model = "gpt-6-luna-low"
+        reader_model = "gpt-6.1-terra-medium"
+    "#,
+    );
+    assert_eq!(issues.len(), 1);
+    assert_eq!(s.provider.default_model, None);
+    s.provider.default_model = Some("gpt-future".into());
+    let saved = s.provider.clone();
+    s.provider.select(Some("codex".into()));
+    assert_eq!(s.provider, saved);
+    assert_eq!(
+        from_toml_str(&toml::to_string(&s).unwrap()).0.provider,
+        saved
+    );
+    s.provider.select(Some("claudecode".into()));
+    assert!(s.provider.default_model.is_none());
+    assert!(s.provider.reader_model.is_none());
+    assert!(s.provider.sweep_model.is_none());
+    assert!(!s.provider.accepts_model("gpt-6.3-astra"));
+    assert!(s.provider.accepts_model("claude-opus-5-6"));
+}
+
+#[test]
 fn defaults_are_valid_and_match_the_plan() {
     let s = Settings::default();
     assert!(

@@ -4,8 +4,7 @@ export function thousands(n: number): string {
 }
 
 /**
- * A model's name from the provider's model list ("Claude Sonnet 5.5"), else its id. The list comes
- * from the service (for "Claude (sign in)" / "Codex (sign in)": Selene's own labels).
+ * Use the name the service found in the provider's catalog or bundled list, else its id.
  */
 export function modelName(models: readonly { id: string; name: string }[], id: string | null | undefined): string | null {
   if (!id) return null;

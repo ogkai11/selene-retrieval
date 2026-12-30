@@ -681,6 +681,15 @@ pub enum KeyCheck {
     Failed,
 }
 
+/// One model choice on Providers & Keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRole {
+    Answer,
+    Sweep,
+    Reader,
+}
+
 /// Providers & Keys (page 21). The key itself never reaches the UI: only whether one is saved
 /// and its last 4 characters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
@@ -700,6 +709,10 @@ pub struct ProviderStatus {
     pub model: Option<String>,
     /// The automatically chosen model ("Automatic ({model})").
     pub default_model: Option<String>,
+    pub sweep_model: Option<String>,
+    pub default_sweep_model: Option<String>,
+    pub reader_model: Option<String>,
+    pub default_reader_model: Option<String>,
     pub models: Vec<ModelOption>,
     /// Remote embeddings are in use (Advanced): the file-text and search-text rows appear.
     pub remote_embeddings: bool,
@@ -720,6 +733,10 @@ impl ProviderStatus {
             last_error: None,
             model: None,
             default_model: None,
+            sweep_model: None,
+            default_sweep_model: None,
+            reader_model: None,
+            default_reader_model: None,
             models: Vec::new(),
             remote_embeddings: false,
             remote_rerank: false,

@@ -1,11 +1,11 @@
 // Page 21 · Providers & Keys: add, check, change or remove the one AI provider (OQ-33) and its key;
-// choose the answer model (automatic by default); see and revoke what may be sent (consents). The
+// choose models for answers and thorough surveys; see and revoke what may be sent (consents). The
 // UI never shows more than the key's last 4 characters. Data is read when the page opens and after
 // each action, never on a timer.
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { commands, type ConsentPurpose, type ConsentRow, type ProviderStatus } from "@/bindings";
+import { commands, type ConsentPurpose, type ConsentRow, type ModelRole, type ProviderStatus } from "@/bindings";
 import { modelName } from "@/lib/format";
 import { useProviderStatus } from "@/components/ConsentDialog";
 import { ErrorPanel } from "@/components/ErrorPanel";
@@ -117,6 +117,7 @@ function ProviderRows({ st, onReplace }: { st: ProviderStatus; onReplace: () => 
   const showError = useErrorToast();
   const ids = useId();
   const [checking, setChecking] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [removing, setRemoving] = useState(false);
   const keepRef = useRef<HTMLButtonElement>(null);
@@ -139,11 +140,15 @@ function ProviderRows({ st, onReplace }: { st: ProviderStatus; onReplace: () => 
       setChecking(false);
     }
   };
-  const setModel = async (v: string) => {
+  const setModel = async (role: ModelRole, v: string) => {
+    if (!st.provider) return;
+    setSavingModel(true);
     try {
-      apply(await unwrap(commands.setProviderModel(v === AUTO ? null : v)));
+      apply(await unwrap(commands.setProviderModel(st.provider, role, v === AUTO ? null : v)));
     } catch (e) {
-      showError(e, () => void setModel(v));
+      showError(e, () => void setModel(role, v));
+    } finally {
+      setSavingModel(false);
     }
   };
   const remove = async () => {
@@ -162,12 +167,17 @@ function ProviderRows({ st, onReplace }: { st: ProviderStatus; onReplace: () => 
 
   const local = st.address !== null && !st.key_saved;
   const signIn = isCliSignIn(st.provider ? { id: st.provider } : null);
-  const modelOptions = [
-    { value: AUTO, label: st.default_model ? `Automatic (${modelName(st.models, st.default_model)})` : "Automatic" },
-    ...st.models.map((m) => ({ value: m.id, label: m.name })),
-    // A model saved earlier that the list no longer offers stays shown and chosen.
-    ...(st.model && !st.models.some((m) => m.id === st.model) ? [{ value: st.model, label: st.model }] : []),
+  const roles: [ModelRole, string, string | null, string | null][] = [
+    ["answer", "Model for answers", st.model, st.default_model],
   ];
+  // An older service only knows the answer setting. Don't send it a survey choice.
+  if (st.default_sweep_model || st.default_reader_model || st.sweep_model || st.reader_model) {
+    roles.push(
+      ["sweep", "File list review", st.sweep_model, st.default_sweep_model],
+      ["reader", "Passage reading", st.reader_model, st.default_reader_model],
+    );
+  }
+  const modelOptions = st.models.map((m) => ({ value: m.id, label: m.name }));
 
   return (
     <Card className="space-y-4" role="region" aria-labelledby={`${ids}-h`}>
@@ -223,21 +233,38 @@ function ProviderRows({ st, onReplace }: { st: ProviderStatus; onReplace: () => 
               )}
             </dd>
 
-            <dt id={`${ids}-model`} className="text-muted-foreground">
-              Model for answers
-            </dt>
-            <dd>
-              <Select
-                labelledBy={`${ids}-model`}
-                value={st.model ?? AUTO}
-                onChange={(v) => void setModel(v)}
-                options={modelOptions}
-                placeholder="Automatic"
-              />
-            </dd>
+            {roles.map(([role, label, selected, automatic]) => {
+              const name = modelName(st.models, automatic);
+              const options = [{ value: AUTO, label: name ? `Automatic · ${name}` : "Automatic" }, ...modelOptions];
+              if (selected && !options.some((m) => m.value === selected)) {
+                options.push({ value: selected, label: selected });
+              }
+              return (
+                <Fragment key={role}>
+                  <dt id={`${ids}-${role}`} className="text-muted-foreground">{label}</dt>
+                  <dd className="min-w-0">
+                    <Select
+                      labelledBy={`${ids}-${role}`}
+                      value={selected ?? AUTO}
+                      onChange={(v) => void setModel(role, v)}
+                      options={options}
+                      disabled={savingModel || checking}
+                      placeholder="Automatic"
+                    />
+                  </dd>
+                </Fragment>
+              );
+            })}
           </>
         )}
       </dl>
+
+      {!confirm && roles.length > 1 && (
+        <CardText>
+          Thorough answers and Prompt Enhancer review the file list, then read selected passages.
+          These steps can run many times, so larger models may use more of your plan.
+        </CardText>
+      )}
 
       {!confirm && st.check === "failed" && st.last_error && (
         <ErrorPanel error={st.last_error} onRetry={() => void checkAgain()} />

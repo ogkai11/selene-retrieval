@@ -74,8 +74,8 @@ export const commands = {
 	saveProvider: (provider: string, key: string | null, address: string | null, check: boolean) => typedError<SaveResult, UiError>(__TAURI_INVOKE("save_provider", { provider, key, address, check })),
 	/**  [Check again]: re-validate the saved key (a user action, not a poll). */
 	checkProvider: () => typedError<ProviderStatus, UiError>(__TAURI_INVOKE("check_provider")),
-	/**  "Model for answers": `None` = automatic. Saves at once. */
-	setProviderModel: (model: string | null) => typedError<ProviderStatus, UiError>(__TAURI_INVOKE("set_provider_model", { model })),
+	/**  Save one provider model choice. `None` restores Automatic for this role. */
+	setProviderModel: (provider: string, role: ModelRole, model: string | null) => typedError<ProviderStatus, UiError>(__TAURI_INVOKE("set_provider_model", { provider, role, model })),
 	/**
 	 *  [Remove provider…] → [Remove]: the key is deleted from Credential Manager, consents are
 	 *  dropped and the answer tools are hidden again.
@@ -867,6 +867,9 @@ export type ModelOption = {
 	name: string,
 };
 
+/**  One model choice on Providers & Keys. */
+export type ModelRole = "answer" | "sweep" | "reader";
+
 /**
  *  Where a search model change ("Use it") is. Pushed by the service's `model.download.*`,
  *  `reembed.*` and `index.swapped` events (never polled).
@@ -971,6 +974,10 @@ export type ProviderStatus = {
 	model: string | null,
 	/**  The automatically chosen model ("Automatic ({model})"). */
 	default_model: string | null,
+	sweep_model: string | null,
+	default_sweep_model: string | null,
+	reader_model: string | null,
+	default_reader_model: string | null,
 	models: ModelOption[],
 	/**  Remote embeddings are in use (Advanced): the file-text and search-text rows appear. */
 	remote_embeddings: boolean,

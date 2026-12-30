@@ -315,6 +315,10 @@ pub fn provider_status(v: &Value) -> ProviderStatus {
         last_error,
         model: s(v, "model"),
         default_model: s(v, "default_model"),
+        sweep_model: s(v, "sweep_model"),
+        default_sweep_model: s(v, "default_sweep_model"),
+        reader_model: s(v, "reader_model"),
+        default_reader_model: s(v, "default_reader_model"),
         models,
         remote_embeddings: v
             .get("remote_embeddings")
@@ -1009,17 +1013,19 @@ pub mod cmd {
         super::provider_call(&*ctx.link, method::PROVIDERS_CHECK, json!({})).await
     }
 
-    /// "Model for answers": `None` = automatic. Saves at once.
+    /// Save one provider model choice. `None` restores Automatic for this role.
     #[tauri::command]
     #[specta::specta]
     pub async fn set_provider_model(
         ctx: State<'_, AppCtx>,
+        provider: String,
+        role: crate::dto::ModelRole,
         model: Option<String>,
     ) -> Result<ProviderStatus, UiError> {
         super::provider_call(
             &*ctx.link,
             method::PROVIDERS_SET_MODEL,
-            json!({ "model": model }),
+            json!({ "provider": provider, "role": role, "model": model }),
         )
         .await
     }
@@ -1917,6 +1923,8 @@ mod tests {
         let st = provider_status(&json!({
             "provider": "keyed", "key_saved": true, "key_last4": "sk-THISISTOOLONG1234",
             "check": "working", "model": null, "default_model": "model-x",
+            "sweep_model": "model-y", "default_sweep_model": "model-x",
+            "reader_model": null, "default_reader_model": "model-y",
             "models": [{"id": "model-x", "display_name": "Model X"}, {"id": "model-y"}],
             "remote_embeddings": false
         }));
@@ -1925,6 +1933,10 @@ mod tests {
         assert_eq!(st.models.len(), 2);
         assert_eq!(st.models[1].name, "model-y");
         assert_eq!(st.default_model.as_deref(), Some("model-x"));
+        assert_eq!(st.sweep_model.as_deref(), Some("model-y"));
+        assert_eq!(st.default_sweep_model.as_deref(), Some("model-x"));
+        assert_eq!(st.reader_model, None);
+        assert_eq!(st.default_reader_model.as_deref(), Some("model-y"));
         let st = provider_status(&json!({
             "provider": "keyed", "key_saved": true, "key_last4": "abcd",
             "last_error": {"code": "ProviderAuth", "ctx": {"provider": "Keyed AI"}}

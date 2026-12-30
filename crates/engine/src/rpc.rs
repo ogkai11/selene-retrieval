@@ -164,6 +164,10 @@ struct ModelParams {
 #[derive(Deserialize, Default)]
 struct ModelChoice {
     #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    role: crate::llm::ModelRole,
+    #[serde(default)]
     model: Option<String>,
 }
 
@@ -422,7 +426,7 @@ pub async fn dispatch_session(
         PROVIDERS_CHECK => Ok(json!({ "status": h.check_provider().await? })),
         PROVIDERS_SET_MODEL => {
             let m: ModelChoice = params(p)?;
-            Ok(json!({ "status": h.set_provider_model(m.model).await? }))
+            Ok(json!({ "status": h.set_role_model(m.provider, m.role, m.model).await? }))
         }
         PROVIDERS_REMOVE => Ok(json!({ "status": h.remove_provider().await? })),
         CONSENT_LIST => to_value(&h.consent_list().await?),

@@ -56,7 +56,7 @@ An AI app that writes its own result can ask for `factsOnly: true` with `sources
 
 ### Models
 
-The user's model plans and, when needed, decides and writes. The provider table has a `sweep_model` for the list and a `reader_model` for reading. Claude uses Haiku 5.5 and Sonnet 5.6 respectively, both at low effort. Other providers default to the reader for both roles. A provider refusal falls back to the user's model for that role. The evaluation overrides are `--sweeper` and `--reader`.
+The answer model plans and, when needed, decides and writes. **Providers & Keys** lets the user choose the file list reviewer (`provider.sweep_model`) and passage reader (`provider.reader_model`) independently. Automatic uses the provider table. Claude defaults to Haiku 5.5 for the list and Sonnet 5.6 for passages, both at low effort. Codex defaults to GPT-6.3 Astra Medium for answers and GPT-6 Luna Low for both survey steps. An explicit Codex effort wins over the step's usual effort. A provider refusal falls back to the answer model for that role. The evaluation overrides `--sweeper` and `--reader` take precedence over the saved choices.
 
 In two earlier same-file comparisons with 12 readers, one run per task, Haiku 5.5 found 86% and 82% in 52 and 39 seconds. Sonnet 5.6 found 100% and 97% in 30 and 21 seconds. Listed costs per task were about $0.07 and $0.82–$0.90 respectively. These were reader comparisons only.
 

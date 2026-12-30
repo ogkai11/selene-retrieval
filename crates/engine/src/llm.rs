@@ -313,6 +313,31 @@ pub(crate) struct ProviderMeta {
 
 const PROVIDER_META_KEY: &str = "provider_state";
 
+impl ProviderMeta {
+    /// Older versions persisted a copy of the bundled list. Only an actual CLI
+    /// catalog for this provider may override the current build's fallback.
+    pub(crate) fn has_catalog_for(&self, id: &str) -> bool {
+        self.provider == id && !self.models_are_hints && !self.models.is_empty()
+    }
+
+    /// An account may have the answer model but no smaller model. Empty means
+    /// use the answer model, just as the survey would after a provider refusal.
+    pub(crate) fn survey_default<'a>(
+        &self,
+        spec: &sr_providers::ProviderSpec,
+        role: &'a str,
+    ) -> &'a str {
+        if spec.is_cli()
+            && self.has_catalog_for(&spec.id)
+            && !self.models.iter().any(|m| m.id == role)
+        {
+            ""
+        } else {
+            role
+        }
+    }
+}
+
 /// `providers.status`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProvidersStatus {
@@ -329,6 +354,10 @@ pub struct ProvidersStatus {
     pub model: Option<String>,
     /// The auto-picked model from the last check (else the registry default).
     pub default_model: Option<String>,
+    pub sweep_model: Option<String>,
+    pub default_sweep_model: Option<String>,
+    pub reader_model: Option<String>,
+    pub default_reader_model: Option<String>,
     pub models: Vec<ModelOut>,
     pub models_are_hints: bool,
     /// Remote embeddings / rerank are not offered by the engine yet (M3: local only).
@@ -337,6 +366,15 @@ pub struct ProvidersStatus {
     /// The chat provider is connected: the app's Ask and Enhance work, MCP `context_answer` is
     /// offered when answers are on.
     pub ready: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModelRole {
+    #[default]
+    Answer,
+    Sweep,
+    Reader,
 }
 
 /// `providers.save` params. `Debug` never prints the key.
@@ -471,7 +509,7 @@ impl EngineHandle {
         }
     }
 
-    fn provider_meta(&self) -> ProviderMeta {
+    pub(crate) fn provider_meta(&self) -> ProviderMeta {
         self.inner()
             .cat
             .read(|c| meta::get(c, PROVIDER_META_KEY))
@@ -496,6 +534,17 @@ impl EngineHandle {
         &self,
         f: impl FnOnce(&mut sr_common::config::Settings),
     ) -> Result<sr_common::config::Settings, Error> {
+        self.try_update_settings(|s| {
+            f(s);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn try_update_settings(
+        &self,
+        f: impl FnOnce(&mut sr_common::config::Settings) -> Result<(), Error>,
+    ) -> Result<sr_common::config::Settings, Error> {
         let _w = self.inner().settings_write.lock().await;
         let mut next = self
             .inner()
@@ -503,7 +552,7 @@ impl EngineHandle {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        f(&mut next);
+        f(&mut next)?;
         // M5-E: policy wins over every settings change.
         self.inner().policy.apply(&mut next);
         let path = self.inner().layout.settings.clone();
@@ -557,10 +606,22 @@ impl EngineHandle {
             },
         };
         let slot = slot.map(|mut x| {
-            if let Some(r) = &self.inner().cfg.sweep_model {
+            if let Some(r) = self
+                .inner()
+                .cfg
+                .sweep_model
+                .as_ref()
+                .or(s.provider.sweep_model.as_ref())
+            {
                 x.sweeper.clone_from(r);
             }
-            if let Some(r) = &self.inner().cfg.reader_model {
+            if let Some(r) = self
+                .inner()
+                .cfg
+                .reader_model
+                .as_ref()
+                .or(s.provider.reader_model.as_ref())
+            {
                 x.reader.clone_from(r);
             }
             x
@@ -680,12 +741,8 @@ impl EngineHandle {
                 .flatten()
         });
         let spec = id.as_deref().and_then(|p| sr_providers::manifest().get(p));
-        // A CLI sign-in row's models come from the provider table, never from the provider (its
-        // CLI can't be asked): shown from the table itself, so a refreshed list and default
-        // reach a saved provider without [Check again] (Amendment 11). The user's own choice
-        // (`model`) is kept as saved.
-        let cli = spec.filter(|x| x.is_cli());
-        let (default_model, models) = match cli {
+        let hints = spec.filter(|x| x.is_cli() && !m.has_catalog_for(&x.id));
+        let (default_model, models) = match hints {
             Some(x) => (
                 x.default_model.clone(),
                 x.model_hints()
@@ -703,6 +760,16 @@ impl EngineHandle {
                 m.models.clone(),
             ),
         };
+        let automatic = |role: &str| {
+            if role.is_empty() {
+                s.provider
+                    .default_model
+                    .clone()
+                    .or_else(|| default_model.clone())
+            } else {
+                Some(role.to_owned())
+            }
+        };
         ProvidersStatus {
             display_name: spec.map(|x| x.display_name.clone()),
             key_saved: key.as_deref().is_some_and(|k| !k.trim().is_empty()),
@@ -711,9 +778,13 @@ impl EngineHandle {
             check: m.check,
             last_error: m.last_error.clone(),
             model: s.provider.default_model.clone(),
+            sweep_model: s.provider.sweep_model.clone(),
+            default_sweep_model: spec.and_then(|x| automatic(m.survey_default(x, x.sweeper()))),
+            reader_model: s.provider.reader_model.clone(),
+            default_reader_model: spec.and_then(|x| automatic(m.survey_default(x, x.reader()))),
             default_model,
             models,
-            models_are_hints: m.models_are_hints || cli.is_some(),
+            models_are_hints: m.models_are_hints || hints.is_some(),
             remote_embeddings: false,
             remote_rerank: false,
             ready: self.llm_slot().is_some(),
@@ -809,7 +880,9 @@ impl EngineHandle {
         self.save_provider_meta(&meta).await?;
         let addr2 = address.clone();
         self.update_settings(move |s| {
-            s.provider.provider = Some(id.clone());
+            // A model choice belongs to one provider. Rechecking/replacing its
+            // key keeps the choice, switching providers starts on Automatic.
+            s.provider.select(Some(id));
             // Page 23: answers are on once a provider is added.
             s.answers.answers_enabled = true;
             s.network.base_url = addr2;
@@ -854,11 +927,14 @@ impl EngineHandle {
             .clone();
         // Exactly the address this provider will be saved with (never another provider's).
         s.network.base_url = address;
-        // M5-C: a CLI sign-in provider is checked by asking its CLI (nothing is sent anywhere).
+        // The CLI owns sign-in. Only an explicit check may refresh its model catalog.
         let spec = sr_providers::manifest().require(id)?.clone();
         if spec.is_cli() {
             self.check_provider_policy(id, None)?;
-            let (default_model, models) = self.check_cli(&spec).await?;
+            let catalog = self.check_cli(&spec, &s).await?;
+            let models_are_hints = catalog.is_none();
+            let models = catalog.unwrap_or_else(|| spec.model_hints());
+            let default_model = sr_providers::remote::discovery::pick_default_model(&spec, &models);
             return Ok(ProviderMeta {
                 provider: id.to_string(),
                 check: CheckState::Working,
@@ -871,7 +947,7 @@ impl EngineHandle {
                         display_name: m.display_name,
                     })
                     .collect(),
-                models_are_hints: true,
+                models_are_hints,
             });
         }
         let h = self.remote_handle(id, key, &s).await?;
@@ -978,11 +1054,35 @@ impl EngineHandle {
         &self,
         model: Option<String>,
     ) -> Result<ProvidersStatus, Error> {
+        self.set_role_model(None, ModelRole::Answer, model).await
+    }
+
+    pub(crate) async fn set_role_model(
+        &self,
+        provider: Option<String>,
+        role: ModelRole,
+        model: Option<String>,
+    ) -> Result<ProvidersStatus, Error> {
         let model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
-        self.update_settings(move |s| s.provider.default_model = model)
-            .await?;
+        self.try_update_settings(move |s| {
+            // Reject a delayed picker event if the active provider has changed.
+            if s.provider.provider.is_none()
+                || (provider.is_some() && provider != s.provider.provider)
+                || model.as_ref().is_some_and(|m| !s.provider.accepts_model(m))
+            {
+                return Err(Error::new(ErrorCode::InvalidInput)
+                    .with_detail("the model does not belong to the selected provider"));
+            }
+            match role {
+                ModelRole::Answer => s.provider.default_model = model,
+                ModelRole::Sweep => s.provider.sweep_model = model,
+                ModelRole::Reader => s.provider.reader_model = model,
+            }
+            Ok(())
+        })
+        .await?;
         self.reload_provider().await?;
         Ok(self.providers_status())
     }
@@ -1018,8 +1118,7 @@ impl EngineHandle {
             self.llm_state().gate.clear_needed(&id, Purpose::ALL);
         }
         self.update_settings(|s| {
-            s.provider.provider = None;
-            s.provider.default_model = None;
+            s.provider.select(None);
             s.network.base_url = None;
             s.answers.answers_enabled = false;
             s.answers.deeper_answers = false;
