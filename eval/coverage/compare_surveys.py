@@ -67,13 +67,26 @@ def compare(control, candidate):
             "notes": reply.get("notes", []),
         }
 
-    return {
+    result = {
         "control": usage(before, old),
         "candidate": usage(after, new),
         "input_ratio": before["input_tokens"] / after["input_tokens"],
         "all_locations": report(old),
         "marked_essential_by_readers": report([r for r in old if r[3].startswith("(essential) ")]),
     }
+    for name, directory, rows in (("control", control, old), ("candidate", candidate, new)):
+        prompt = directory / "prompt.md"
+        if not prompt.is_file():
+            continue
+        text = prompt.read_text(encoding="utf-8")
+        references = [(path, int(start), int(end)) for path, start, end in
+                      re.findall(r"`([^`\n]+):(\d+)-(\d+)`", text)]
+        exact = {row[:3] for row in rows}
+        result[name]["references"] = len(references)
+        result[name]["unverified_references"] = [r for r in references if r not in exact]
+        if name == "control":
+            result["control_prompt_locations"] = report(references)
+    return result
 
 
 if __name__ == "__main__":

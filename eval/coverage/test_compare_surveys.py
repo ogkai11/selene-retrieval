@@ -36,6 +36,15 @@ class PairedRuns(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(self.old, self.new)
 
+    def test_reference_support_is_stricter_than_cross_run_overlap(self):
+        (self.old / "prompt.md").write_text("Read `a:1-3` and `b:2-3`.")
+        (self.new / "prompt.md").write_text("Read `a:1-3` and `a:3-7`.")
+        result = compare(self.old, self.new)
+        self.assertEqual(result["control_prompt_locations"]["overlapping"], 1)
+        self.assertEqual(result["control_prompt_locations"]["no_overlap"], [("b", 2, 3)])
+        self.assertEqual(result["control"]["unverified_references"], [])
+        self.assertEqual(result["candidate"]["unverified_references"], [("a", 1, 3)])
+
     def test_rejects_incomplete_or_unusable_evidence(self):
         for bad in ("", "[1] :1-3 x", "### a\n[2] :1-3 x", "### a\n[1] :3-1 x"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

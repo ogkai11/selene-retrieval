@@ -58,7 +58,7 @@ What this shows:
 
 Use identical indexed content, permissions, provider settings and a saved question. Record the exact UTF-8 service question in `question.txt` and the full `structuredContent` object in `structured.json` in each run directory. Keep these files and the comparison output private because they can contain project text. Run the comparison offline with `python3 eval/coverage/compare_surveys.py <control-dir> <candidate-dir>`.
 
-The report compares token counts, gaps and numbered fact locations. A control location overlaps when a candidate fact touches any of its lines in the same file. The script also reports reader-marked essential locations separately. Two different facts can overlap, and a fact can be supported elsewhere. Check the evidence and both final prompts against requirements recorded before the trial. Only the benchmark above uses the judged gold set.
+The report compares token counts, gaps and numbered fact locations. A control location overlaps when a candidate fact touches any of its lines in the same file. The script also reports reader-marked essential locations separately. Optionally save each complete enhancement as `prompt.md`. The comparison reports overlap with the control prompt’s inline references. It also checks whether each backticked path and line range exactly matches a fact in that run. Two different facts can overlap, and a fact can be supported elsewhere. Check the evidence and both final prompts against requirements recorded before the trial. Only the benchmark above uses the judged gold set.
 
 ## How it works
 
