@@ -403,10 +403,25 @@ pub struct HostLock {
 }
 
 impl HostLock {
-    /// `Ok(None)` when another daemon holds it (the caller exits 0 quietly).
+    /// Tries before the lock counts as another daemon's, and the pause between them. A client
+    /// that waits for a daemon ([`sr_client::attach`]) probes the lock by taking it for a moment;
+    /// that must not make the daemon it is waiting for leave.
+    const TRIES: u32 = 6;
+    const RETRY_PAUSE: Duration = Duration::from_millis(25);
+
+    /// `Ok(None)` when another daemon holds it (the caller exits 0 quietly). Blocks for at most
+    /// `TRIES` × `RETRY_PAUSE`.
     pub fn acquire(data_dir: &Path) -> io::Result<Option<Self>> {
         let path = data_dir.join(naming::HOST_LOCK);
-        Ok(sys::lock_file(&path, false)?.map(|f| Self { _file: f, path }))
+        for attempt in 1..=Self::TRIES {
+            if let Some(f) = sys::lock_file(&path, false)? {
+                return Ok(Some(Self { _file: f, path }));
+            }
+            if attempt < Self::TRIES {
+                std::thread::sleep(Self::RETRY_PAUSE);
+            }
+        }
+        Ok(None)
     }
 }
 

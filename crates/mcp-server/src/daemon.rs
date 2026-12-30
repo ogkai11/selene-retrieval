@@ -3,8 +3,9 @@
 //! Start order (the binary's `main` does steps 1–2 before anything else):
 //! 1. `sr_providers::dml::harden_dll_search()` — first statement of `main` (4.8);
 //! 2. install the single rustls crypto provider (3.13);
-//! 3. data dir: short plain local path (3.12), created, protected ACL (user + SYSTEM);
-//! 4. `HostLock::acquire` (another daemon holds it → exit 0 quietly);
+//! 3. data dir: short plain local path (3.12), then `HostLock::acquire` before anything slow or
+//!    visible (another daemon holds it → exit 0 at once, nothing logged);
+//! 4. data dir prepared, protected ACL (user + SYSTEM), logging;
 //! 5. `packaged_context_error()` → refuse to own stores in an MSIX context (exit 4, U8);
 //! 6. `pipe::serve` on an [`EngineSlot`] (M2 tester O1): the handshake, MCP `initialize`,
 //!    `tools/list`, status ("Starting…") and event subscriptions answer while the engine starts;
@@ -20,7 +21,7 @@
 //!    request (index move) drains the pipe. Idle rule (never while HTTP is on); `stopped()` →
 //!    exit 0.
 //!
-//! R34 (M5-E): when the moved search index is missing (step 3), the daemon does not exit 3 at
+//! R34 (M5-E): when the moved search index is missing (step 4), the daemon does not exit 3 at
 //! once. It opens the pipe in a **recovery mode** ([`run_recovery`]): status "Search index not
 //! found" with the details, every engine call answers `IndexMissing` ("Reconnect the drive, or
 //! move the index back"), `index_location.recover` (Move it back / Start fresh) is served, and
@@ -44,6 +45,9 @@ pub const EXIT_PACKAGED: u8 = 4;
 
 /// Idle rule (U24): exit after this long with no session and an empty queue.
 pub const IDLE_EXIT: Duration = Duration::from_secs(10 * 60);
+
+/// How long a drained daemon waits for its last blocking work (a model run or load) to end.
+const EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// R34: how often the recovery mode checks whether the missing index is back.
 pub const RECOVERY_POLL: Duration = Duration::from_secs(3);
@@ -108,7 +112,12 @@ fn init_logging(dir: &std::path::Path) -> Option<tracing_appender::non_blocking:
     // Env override only in debug builds (U3). INFO never carries query or file text.
     let filter = sr_client::naming::dev_env("SR_LOG")
         .and_then(|v| EnvFilter::try_new(v.to_string_lossy()).ok())
-        .unwrap_or_else(|| EnvFilter::new("info,lance=warn,lancedb=warn,tantivy=warn,ort=warn"));
+        .unwrap_or_else(|| {
+            // Lance's scanner repeats one deprecation note with every vector search.
+            EnvFilter::new(
+                "info,lance=warn,lance::dataset::scanner=error,lancedb=warn,tantivy=warn,ort=warn",
+            )
+        });
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(w)
@@ -132,9 +141,22 @@ pub fn run(args: DaemonArgs) -> u8 {
             return EXIT_START_FAILED;
         }
     };
+    if let Err(e) = sr_engine::datadir::validate_index_root(&dir) {
+        eprintln!("{}", e.user_message().agent_text());
+        return EXIT_START_FAILED;
+    }
+    // One host per user + data dir. First, so a duplicate is gone before anyone sees it.
+    let lock = match HostLock::acquire(&dir) {
+        Ok(Some(l)) => l,
+        Ok(None) => return EXIT_OK,
+        Err(e) => {
+            eprintln!("host lock: {e}");
+            return EXIT_START_FAILED;
+        }
+    };
     // R34 (M5-E): a moved index that is missing → recovery mode (never an empty fork).
     if let Some(info) = sr_engine::recover::missing_index(&dir) {
-        return run_recovery(dir, info);
+        return run_recovery(dir, info, lock);
     }
     let layout = match sr_engine::datadir::prepare(&dir) {
         Ok(l) => l,
@@ -149,18 +171,6 @@ pub fn run(args: DaemonArgs) -> u8 {
         return EXIT_START_FAILED;
     }
     let _log = init_logging(&dir);
-    // 4. One host per user + data dir.
-    let lock = match HostLock::acquire(&dir) {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            tracing::info!(target: "sr_daemon", "another daemon owns this data folder; exiting");
-            return EXIT_OK;
-        }
-        Err(e) => {
-            tracing::error!(target: "sr_daemon", err = %e, "host lock failed");
-            return EXIT_START_FAILED;
-        }
-    };
     // 5. Never own stores from a packaged (MSIX) context.
     if let Some(e) = pipe::packaged_context_error() {
         tracing::error!(target: "sr_daemon", err = %e, "packaged context; refusing to start");
@@ -350,14 +360,17 @@ pub fn run(args: DaemonArgs) -> u8 {
         http.abort();
         EXIT_OK
     });
+    // The runtime's last blocking work may still use the stores: the next daemon waits for it.
+    // Bounded, because no client starts a new daemon while this one holds the lock.
+    rt.shutdown_timeout(EXIT_WAIT);
     drop(lock);
     code
 }
 
 /// R34 (M5-E): serve the pipe while the moved index is missing. Returns the exit code: 0 after
 /// a recovery choice or when the index came back (the next attach starts normally), 3 after the
-/// idle time with no client.
-pub fn run_recovery(dir: PathBuf, info: sr_common::api::IndexMissingInfo) -> u8 {
+/// idle time with no client. Holds `lock` for as long as it runs.
+pub fn run_recovery(dir: PathBuf, info: sr_common::api::IndexMissingInfo, lock: HostLock) -> u8 {
     let e = sr_engine::recover::missing_error(&info);
     eprintln!("{}", e.user_message().agent_text());
     if let Err(e) = sr_engine::datadir::restrict_acl(&dir) {
@@ -365,14 +378,6 @@ pub fn run_recovery(dir: PathBuf, info: sr_common::api::IndexMissingInfo) -> u8 
         return EXIT_START_FAILED;
     }
     let _log = init_logging(&dir);
-    let lock = match HostLock::acquire(&dir) {
-        Ok(Some(l)) => l,
-        Ok(None) => return EXIT_OK,
-        Err(e) => {
-            tracing::error!(target: "sr_daemon", err = %e, "host lock failed");
-            return EXIT_START_FAILED;
-        }
-    };
     if let Some(e) = pipe::packaged_context_error() {
         tracing::error!(target: "sr_daemon", err = %e, "packaged context; refusing to start");
         return EXIT_PACKAGED;
@@ -434,6 +439,9 @@ pub fn run_recovery(dir: PathBuf, info: sr_common::api::IndexMissingInfo) -> u8 
         server.stopped().await;
         code
     });
+    // The runtime's last blocking work may still use the stores: the next daemon waits for it.
+    // Bounded, because no client starts a new daemon while this one holds the lock.
+    rt.shutdown_timeout(EXIT_WAIT);
     drop(lock);
     code
 }

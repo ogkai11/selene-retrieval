@@ -1426,8 +1426,53 @@ impl EngineHandle {
     }
 }
 
+/// `meta` key: sha256 of the model file that turned out to be unusable when it was loaded.
+#[cfg(feature = "local")]
+const LOAD_FAILED_KEY: &str = "embed.load_failed";
+
+/// The active index's embedder at engine start. Its files are checked, but no session is held
+/// until something is embedded ([`sr_providers::LocalEmbedder::open`]), except when the start
+/// needs the outcome of a real load:
+/// * the integrated-GPU probe is still pending: it decides the plan and is cached per driver;
+/// * the same file could not be used the last time it was loaded (damaged with the right size):
+///   the error must reach the start, which then falls back and repairs.
+#[cfg(feature = "local")]
+async fn start_local(
+    cat: &Arc<Catalog>,
+    gpu: &crate::gpu::GpuContext,
+    mut o: sr_providers::LocalOptions,
+    sink: Arc<dyn sr_providers::EventSink>,
+    wait: &Arc<crate::fullscreen::FullscreenWait>,
+) -> Result<Arc<dyn EmbeddingProvider>, Error> {
+    gpu.apply_with_wait(&mut o, Some(wait));
+    let (model, sha256) = (o.tier.model_id, o.file.sha256);
+    let failed = cat
+        .read_async(|c| meta::get(c, LOAD_FAILED_KEY))
+        .await?
+        .is_some_and(|s| s == sha256);
+    let c2 = cat.clone();
+    o.on_load_error = Some(Arc::new(move |e: &Error| {
+        tracing::error!(target: "sr_engine::embed", model, code = %e.code, err = %e, "search model could not be loaded; the next start checks it in full");
+        if let Err(e) = c2.write_blocking(move |c| meta::set(c, LOAD_FAILED_KEY, sha256)) {
+            tracing::warn!(target: "sr_engine::embed", err = %e, "could not remember the failed load");
+        }
+    }));
+    let e = if failed || gpu.reason == sr_common::tier::EpPlanReason::ProbePending {
+        let e = sr_providers::LocalEmbedder::load(o.clone(), sink.clone()).await?;
+        let _ = gpu.record_load(e.load_report());
+        if failed {
+            cat.write(|c| meta::delete(c, LOAD_FAILED_KEY)).await?;
+        }
+        e
+    } else {
+        sr_providers::LocalEmbedder::open(o.clone(), sink.clone()).await?
+    };
+    tracing::info!(target: "sr_engine::embed", model, ep = ?e.active_ep(), sessions = e.loaded_sessions(), "active search model ready");
+    Ok(gpu.with_fullscreen_fallback(e, &o, sink, wait))
+}
+
 /// Startup: the provider for the default collection's **active** index (sticky variant). A
-/// downloaded Standard/High model is loaded from `<data>\models`; if its files are gone or
+/// downloaded Standard/High model is used from `<data>\models`; if its files are gone or
 /// damaged the bundled model is used and [`on_engine_ready`] rebuilds with it (search would
 /// otherwise have no usable index).
 #[cfg(feature = "local")]
@@ -1462,14 +1507,9 @@ pub(crate) async fn load_active_local(
     {
         let ml = &crate::multilingual::MULTILINGUAL;
         let paths = crate::multilingual::paths(&cfg.data_dir, &file);
-        let mut o = sr_providers::LocalOptions::new(ml, file, paths, gpu.plan);
-        gpu.apply_with_wait(&mut o, Some(wait));
-        match sr_providers::LocalEmbedder::load(o.clone(), sink.clone()).await {
-            Ok(e) => {
-                let _ = gpu.record_load(e.load_report());
-                tracing::info!(target: "sr_engine::embed", model = ml.model_id, ep = ?e.active_ep(), "active search model loaded");
-                return Ok(gpu.with_fullscreen_fallback(e, &o, sink.clone(), wait));
-            }
+        let o = sr_providers::LocalOptions::new(ml, file, paths, gpu.plan);
+        match start_local(cat, gpu, o, sink.clone(), wait).await {
+            Ok(p) => return Ok(p),
             Err(e) => {
                 tracing::error!(target: "sr_engine::embed", code = %e.code, err = %e, "multilingual search model unusable; falling back to the built-in model and rebuilding");
                 repair_needed()
@@ -1490,14 +1530,9 @@ pub(crate) async fn load_active_local(
             .find(|f| f.sha256 == p.spec.variant_sha256)
         {
             let store = ModelStore::in_data_dir(&cfg.data_dir);
-            let mut o = sr_providers::LocalOptions::new(tp, file, store.paths(tp, &file), gpu.plan);
-            gpu.apply_with_wait(&mut o, Some(wait));
-            match sr_providers::LocalEmbedder::load(o.clone(), sink.clone()).await {
-                Ok(e) => {
-                    let _ = gpu.record_load(e.load_report());
-                    tracing::info!(target: "sr_engine::embed", model = tp.model_id, ep = ?e.active_ep(), "active search model loaded");
-                    return Ok(gpu.with_fullscreen_fallback(e, &o, sink.clone(), wait));
-                }
+            let o = sr_providers::LocalOptions::new(tp, file, store.paths(tp, &file), gpu.plan);
+            match start_local(cat, gpu, o, sink.clone(), wait).await {
+                Ok(p) => return Ok(p),
                 Err(e) => {
                     tracing::error!(target: "sr_engine::embed", code = %e.code, err = %e, "active search model unusable; falling back to the built-in model and rebuilding");
                     repair_needed()
@@ -1508,12 +1543,8 @@ pub(crate) async fn load_active_local(
             }
         }
     }
-    let mut o = sr_providers::LocalOptions::bundled(&cfg.app_dir, gpu.plan);
-    gpu.apply_with_wait(&mut o, Some(wait));
-    let e = sr_providers::LocalEmbedder::load(o.clone(), sink.clone()).await?;
-    let _ = gpu.record_load(e.load_report());
-    tracing::info!(target: "sr_engine::embed", ep = ?e.active_ep(), load_ms = e.load_report().load_ms, "bundled model loaded");
-    Ok(gpu.with_fullscreen_fallback(e, &o, sink, wait))
+    let o = sr_providers::LocalOptions::bundled(&cfg.app_dir, gpu.plan);
+    start_local(cat, gpu, o, sink, wait).await
 }
 
 fn repair_needed() -> &'static Mutex<HashSet<PathBuf>> {

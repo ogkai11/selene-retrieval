@@ -1,12 +1,13 @@
-//! The worker pool: bounded permits (backpressure), one OS thread per worker slot, the
+//! The worker pool: bounded permits (backpressure), one OS thread per worker slot with a worker
+//! process only while there is work, the
 //! AppContainer → low-IL fallback (Windows; macOS has one mode, Seatbelt, and no fallback),
 //! recycling and the outcome → `ExtractError` mapping.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,20 @@ struct JobMsg {
     kind: DocKind,
     reply: oneshot::Sender<Reply>,
     _permit: OwnedSemaphorePermit,
+}
+
+/// Admitted jobs waiting for a slot. Never longer than the number of permits.
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<VecDeque<JobMsg>>,
+    added: Condvar,
+}
+
+enum Next {
+    Job(JobMsg),
+    /// No job within the time limit.
+    Idle,
+    Shutdown,
 }
 
 #[derive(Default)]
@@ -57,7 +72,7 @@ struct ModeState {
 struct Shared {
     cfg: ExtractConfig,
     permits: Arc<Semaphore>,
-    tx: Mutex<Option<SyncSender<JobMsg>>>,
+    queue: Queue,
     shutdown: AtomicBool,
     next_id: AtomicU64,
     counters: Counters,
@@ -91,7 +106,8 @@ impl std::fmt::Debug for ExtractPool {
 
 impl ExtractPool {
     /// Validates the configuration, prepares the sandbox (AppContainer profile, install-dir ACL)
-    /// and starts the worker slots (each warms up one worker in the background).
+    /// and starts the worker slots. No worker process runs until a file needs one (except the
+    /// short start-up probe of an `Auto` pool, `needs_sandbox_probe`).
     pub fn start(mut cfg: ExtractConfig) -> Result<ExtractPool, Error> {
         // Fail closed: no pool (and so no worker) where the platform has no sandbox yet.
         crate::sandbox::platform_supported()?;
@@ -114,11 +130,10 @@ impl ExtractPool {
             tracing::warn!(reason = %r, "extract sandbox: using the low-integrity fallback");
         }
         let n = cfg.workers;
-        let (tx, rx) = sync_channel::<JobMsg>(n + cfg.queue);
         let shared = Arc::new(Shared {
             permits: Arc::new(Semaphore::new(n + cfg.queue)),
             cfg,
-            tx: Mutex::new(Some(tx)),
+            queue: Queue::default(),
             shutdown: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             counters: Counters::default(),
@@ -127,14 +142,12 @@ impl ExtractPool {
             pids: Mutex::new(Vec::new()),
             pdf_engine_error: Mutex::new(None),
         });
-        let rx = Arc::new(Mutex::new(rx));
         let mut slots = Vec::with_capacity(n);
         for i in 0..n {
             let sh = Arc::clone(&shared);
-            let rx = Arc::clone(&rx);
             let h = std::thread::Builder::new()
                 .name(format!("sr-extract-slot-{i}"))
-                .spawn(move || slot_main(&sh, &rx, i))
+                .spawn(move || slot_main(&sh, i))
                 .map_err(|e| {
                     Error::new(ErrorCode::Internal)
                         .with_detail("could not start an extract slot thread")
@@ -183,9 +196,6 @@ impl ExtractPool {
         kind: DocKind,
         permit: OwnedSemaphorePermit,
     ) -> Result<oneshot::Receiver<Reply>, ExtractError> {
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return Err(shut_down());
-        }
         let (tx, rx) = oneshot::channel();
         let msg = JobMsg {
             id: self.shared.next_id.fetch_add(1, Ordering::Relaxed),
@@ -194,20 +204,15 @@ impl ExtractPool {
             reply: tx,
             _permit: permit,
         };
-        let guard = lock(&self.shared.tx);
-        let Some(sender) = guard.as_ref() else {
+        let mut jobs = lock(&self.shared.queue.jobs);
+        // Under the queue lock: a slot that saw the shutdown never looks at the queue again.
+        if self.shared.shutdown.load(Ordering::Acquire) {
             return Err(shut_down());
-        };
-        // Never blocks: the channel holds as many jobs as there are permits.
-        match sender.try_send(msg) {
-            Ok(()) => Ok(rx),
-            Err(TrySendError::Disconnected(_)) => Err(shut_down()),
-            Err(TrySendError::Full(_)) => Err(ExtractError::new(
-                Error::new(ErrorCode::Busy).with_detail("extract queue full"),
-                Disposition::Retry,
-                FailureCause::Busy,
-            )),
         }
+        jobs.push_back(msg);
+        drop(jobs);
+        self.shared.queue.added.notify_one();
+        Ok(rx)
     }
 
     /// Permits currently free (diagnostics).
@@ -277,9 +282,13 @@ impl ExtractPool {
 
     /// Kills every worker, fails queued jobs with `Cancelled` and joins the slot threads.
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::Release);
         self.shared.permits.close();
-        lock(&self.shared.tx).take();
+        {
+            // Under the queue lock, so no slot misses it between its check and its wait.
+            let _jobs = lock(&self.shared.queue.jobs);
+            self.shared.shutdown.store(true, Ordering::Release);
+        }
+        self.shared.queue.added.notify_all();
         for (_, k) in lock(&self.shared.live).iter().flatten() {
             k.kill();
         }
@@ -573,7 +582,45 @@ impl Shared {
     }
 }
 
-fn slot_main(shared: &Arc<Shared>, rx: &Arc<Mutex<Receiver<JobMsg>>>, slot: usize) {
+impl Queue {
+    /// The next job. `idle`: give up after this long; `None` waits as long as it takes. Jobs still
+    /// queued at shutdown are handed out too (the slot answers them with `Cancelled`).
+    fn next(&self, shutdown: &AtomicBool, idle: Option<Duration>) -> Next {
+        let empty =
+            |jobs: &mut VecDeque<JobMsg>| jobs.is_empty() && !shutdown.load(Ordering::Acquire);
+        let jobs = lock(&self.jobs);
+        let mut jobs = match idle {
+            None => self
+                .added
+                .wait_while(jobs, empty)
+                .unwrap_or_else(|p| p.into_inner()),
+            Some(d) => {
+                self.added
+                    .wait_timeout_while(jobs, d, empty)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
+            }
+        };
+        match jobs.pop_front() {
+            Some(j) => Next::Job(j),
+            None if shutdown.load(Ordering::Acquire) => Next::Shutdown,
+            None => Next::Idle,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        lock(&self.jobs).is_empty()
+    }
+}
+
+/// Whether the pool must start one worker right away to learn which token really works here:
+/// `reduced protection` in the status would otherwise claim the AppContainer until the first
+/// file proves it wrong. With a fixed mode there is nothing to learn.
+fn needs_sandbox_probe(cfg: &ExtractConfig, token: TokenKind) -> bool {
+    cfg.sandbox == SandboxMode::Auto && token == TokenKind::AppContainer
+}
+
+fn slot_main(shared: &Arc<Shared>, slot: usize) {
     let wd = match Watchdog::new() {
         Ok(w) => w,
         Err(e) => {
@@ -582,17 +629,29 @@ fn slot_main(shared: &Arc<Shared>, rx: &Arc<Mutex<Receiver<JobMsg>>>, slot: usiz
         }
     };
     let mut worker: Option<Worker> = None;
-    if !shared.shutdown.load(Ordering::Acquire) {
+    let token = lock(&shared.mode).token;
+    if slot == 0
+        && needs_sandbox_probe(&shared.cfg, token)
+        && !shared.shutdown.load(Ordering::Acquire)
+    {
         worker = shared.spawn_worker(&wd).ok();
         shared.set_live(slot, worker.as_ref());
+        if shared.queue.is_empty() {
+            shared.set_live(slot, None);
+            worker = None;
+        }
     }
     loop {
-        let msg = {
-            let r = lock(rx);
-            match r.recv() {
-                Ok(m) => m,
-                Err(_) => break,
+        let idle = worker.as_ref().map(|_| shared.cfg.idle_exit);
+        let msg = match shared.queue.next(&shared.shutdown, idle) {
+            Next::Job(m) => m,
+            Next::Idle => {
+                tracing::debug!(slot, "ending idle extract worker");
+                shared.set_live(slot, None);
+                worker = None;
+                continue;
             }
+            Next::Shutdown => break,
         };
         let reply = if shared.shutdown.load(Ordering::Acquire) {
             Err(shut_down())
@@ -675,6 +734,10 @@ fn run_job(
             }
         }
         shared.set_live(slot, worker.as_ref());
+        // A shutdown during the start had no worker to kill yet.
+        if shared.shutdown.load(Ordering::Acquire) {
+            return fail(shut_down());
+        }
     }
     let Some(w) = worker.as_mut() else {
         return fail(ExtractError::new(

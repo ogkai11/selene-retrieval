@@ -16,6 +16,9 @@
 //! * Every failure is an [`ExtractError`] holding one `sr_common::Error` (plain `UserMessage`) and
 //!   a [`Disposition`]: `DeadLetter` (a property of the file: record it per file and skip it until
 //!   it changes) or `Retry` (transient: file locked, worker could not start, shutting down).
+//! * Workers start when a file needs one and end after `idle_exit` without work, so an idle daemon
+//!   has none. Only an `Auto` pool on Windows starts one at once and ends it again: whether the
+//!   AppContainer works on this PC ("reduced protection") must be known before the first file.
 //! * Workers are recycled after a job whose peak commit exceeds `recycle_peak_bytes` and every
 //!   `recycle_after_jobs` jobs; a killed or crashed worker is replaced on the next job.
 //! * macOS (Amendment 18.2): the worker applies a Seatbelt deny-default profile to itself before
@@ -96,6 +99,8 @@ pub struct ExtractConfig {
     pub timeout_base: Duration,
     pub timeout_per_mib: Duration,
     pub timeout_max: Duration,
+    /// End a worker that had no file for this long; the next file starts a new one (default 60 s).
+    pub idle_exit: Duration,
     /// Deadline for a new worker to send its ready frame.
     pub spawn_timeout: Duration,
     /// Files above this are refused without contacting a worker (default 200 MiB).
@@ -117,6 +122,7 @@ impl ExtractConfig {
             memory_limit: 1 << 30,
             recycle_peak_bytes: 256 << 20,
             recycle_after_jobs: 5000,
+            idle_exit: Duration::from_secs(60),
             timeout_base: Duration::from_secs(15),
             timeout_per_mib: Duration::from_millis(500),
             timeout_max: Duration::from_secs(120),

@@ -377,14 +377,19 @@ fn shutdown_kills_running_workers_and_cancels_waiters() {
     let pool = std::sync::Arc::new(pool);
     let rt = rt();
     rt.block_on(async {
-        let p2 = std::sync::Arc::clone(&pool);
-        let h = tokio::spawn(async move { p2.extract(probe("hang"), DocKind::Text).await });
+        // One hanging job per worker: workers only run while there is work.
+        let jobs: Vec<_> = (0..2)
+            .map(|_| {
+                let pool = std::sync::Arc::clone(&pool);
+                tokio::spawn(async move { pool.extract(probe("hang"), DocKind::Text).await })
+            })
+            .collect();
         let t0 = Instant::now();
         while pool.live_pids().len() < 2 && t0.elapsed() < Duration::from_secs(20) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(pool.live_pids().len(), 2);
-        tokio::time::sleep(Duration::from_millis(200)).await; // the hang job is running
+        tokio::time::sleep(Duration::from_millis(200)).await; // the hang jobs are running
         let t = Instant::now();
         pool.shutdown();
         assert!(
@@ -392,8 +397,9 @@ fn shutdown_kills_running_workers_and_cancels_waiters() {
             "shutdown took {:?}",
             t.elapsed()
         );
-        let r = h.await.unwrap();
-        assert!(r.is_err());
+        for j in jobs {
+            assert!(j.await.unwrap().is_err());
+        }
         assert!(
             pool.leaked_workers().is_empty(),
             "{:?}",

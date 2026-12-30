@@ -279,46 +279,68 @@ pub fn load_verified(
     })
 }
 
+/// The cheap start-up check, without holding the model in memory: the ONNX file exists with its
+/// pinned size, the (small) tokenizer files match their sha256. Same errors as [`load_verified`],
+/// which still checks every byte before ONNX Runtime sees it.
+pub fn check_present(
+    tier: &'static TierProfile,
+    file: &ModelFile,
+    paths: &ModelPaths,
+) -> Result<()> {
+    ensure_file_belongs(tier, file)?;
+    check_len(tier, &paths.onnx, file.bytes)?;
+    for a in tokenizer_pins_for(tier).files() {
+        read_pinned(tier, &paths.tokenizer_dir.join(a.name), None, a.sha256)?;
+    }
+    Ok(())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn read_error(tier: &TierProfile, path: &Path, e: std::io::Error) -> Error {
+    let mut err = Error::from(e);
+    err.ctx.model = Some(tier.model_id.to_owned());
+    err.with_detail(format!("model file {}", file_name(path)))
+}
+
+fn integrity_error(tier: &TierProfile, detail: String) -> Error {
+    let mut e = Error::new(ErrorCode::ModelIntegrity).with_detail(detail);
+    e.ctx.model = Some(tier.model_id.to_owned());
+    e
+}
+
+fn check_len(tier: &TierProfile, path: &Path, want: u64) -> Result<()> {
+    let len = std::fs::metadata(path)
+        .map_err(|e| read_error(tier, path, e))?
+        .len();
+    if len != want {
+        return Err(integrity_error(
+            tier,
+            format!("{}: {len} bytes, pinned {want}", file_name(path)),
+        ));
+    }
+    Ok(())
+}
+
 fn read_pinned(
     tier: &TierProfile,
     path: &Path,
     want_len: Option<u64>,
     want_sha: &str,
 ) -> Result<Vec<u8>> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let model_err = |code: ErrorCode, detail: String| {
-        let mut e = Error::new(code).with_detail(detail);
-        e.ctx.model = Some(tier.model_id.to_owned());
-        e
-    };
     if let Some(want) = want_len {
-        let len = std::fs::metadata(path)
-            .map_err(|e| {
-                let mut err = Error::from(e);
-                err.ctx.model = Some(tier.model_id.to_owned());
-                err.with_detail(format!("model file {name}"))
-            })?
-            .len();
-        if len != want {
-            return Err(model_err(
-                ErrorCode::ModelIntegrity,
-                format!("{name}: {len} bytes, pinned {want}"),
-            ));
-        }
+        check_len(tier, path, want)?;
     }
-    let bytes = std::fs::read(path).map_err(|e| {
-        let mut err = Error::from(e);
-        err.ctx.model = Some(tier.model_id.to_owned());
-        err.with_detail(format!("model file {name}"))
-    })?;
+    let bytes = std::fs::read(path).map_err(|e| read_error(tier, path, e))?;
     let got = sha256_hex(&bytes);
     if got != want_sha {
-        return Err(model_err(
-            ErrorCode::ModelIntegrity,
-            format!("{name}: sha256 {got}, pinned {want_sha}"),
+        return Err(integrity_error(
+            tier,
+            format!("{}: sha256 {got}, pinned {want_sha}", file_name(path)),
         ));
     }
     Ok(bytes)
@@ -416,10 +438,14 @@ mod tests {
         // missing
         let e = load_verified(&MINIMUM, &MINIMUM.gpu_file, &paths).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
+        let cheap = check_present(&MINIMUM, &MINIMUM.gpu_file, &paths).unwrap_err();
+        assert_eq!((cheap.code, &cheap.ctx.model), (e.code, &e.ctx.model));
         assert_eq!(e.ctx.model.as_deref(), Some(MINIMUM.model_id));
         // wrong size
         std::fs::write(&paths.onnx, b"not a model").unwrap();
         let e = load_verified(&MINIMUM, &MINIMUM.gpu_file, &paths).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ModelIntegrity);
+        let e = check_present(&MINIMUM, &MINIMUM.gpu_file, &paths).unwrap_err();
         assert_eq!(e.code, ErrorCode::ModelIntegrity);
         // right size, wrong bytes (sparse-ish file of zeros)
         let f = std::fs::File::create(&paths.onnx).unwrap();
