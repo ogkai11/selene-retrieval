@@ -568,6 +568,8 @@ struct Work<'a> {
     seen: BTreeMap<usize, Claimed>,
     facts: Vec<Fact>,
     leads: Vec<Lead>,
+    /// Named continuations resolve locally without consuming a follow-up search.
+    lead_searches: usize,
     /// `(file, first line)` of every part read.
     read: HashSet<(FileId, u32)>,
     /// A selected or ungraded part without a successful read, by map index.
@@ -613,6 +615,7 @@ impl<'a> Work<'a> {
             seen: BTreeMap::new(),
             facts: Vec::new(),
             leads: Vec::new(),
+            lead_searches: 0,
             read: HashSet::new(),
             not_read: BTreeSet::new(),
             passages: Vec::new(),
@@ -1288,9 +1291,12 @@ impl<'a> Work<'a> {
         for l in leads {
             if !self.leads.iter().any(|x| x.look_for == l.look_for) {
                 self.leads.push(l.clone());
-                if l.look_for.contains(':') && !self.find_parts(&l.look_for).is_empty() {
+                if (l.look_for.contains(':') || self.lead_searches >= LEADS)
+                    && !self.find_parts(&l.look_for).is_empty()
+                {
                     self.follow(&l, &[]);
-                } else if self.leads.len() <= LEADS {
+                } else if self.lead_searches < LEADS {
+                    self.lead_searches += 1;
                     fresh.push(l);
                 } else {
                     self.coverage
@@ -1536,7 +1542,13 @@ impl<'a> Work<'a> {
         // A new round has its own wishes: only what it asks for is read, not old maybes.
         self.claimed.clear();
         for name in &more.files {
-            for i in self.find_parts(name) {
+            let parts = self.find_parts(name);
+            if parts.is_empty() {
+                self.coverage
+                    .index_notes
+                    .push(format!("No indexed passage matched “{name}”."));
+            }
+            for i in parts {
                 self.claimed.entry(i).or_default().grade = Some(0);
             }
         }

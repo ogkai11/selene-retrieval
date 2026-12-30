@@ -153,7 +153,10 @@ impl Shelf {
     fn lines_with(&self, hit: impl Fn(&str) -> bool, limit: usize) -> Vec<Found> {
         let mut out = Vec::new();
         for c in &self.cards {
-            for (n, l) in &self.texts[&c.file].lines {
+            let Some(t) = self.texts.get(&c.file) else {
+                continue;
+            };
+            for (n, l) in &t.lines {
                 if hit(&l.to_lowercase()) && out.len() < limit {
                     out.push(Found {
                         file: c.file,
@@ -1023,4 +1026,32 @@ async fn a_broad_literal_still_has_an_independent_search_route() {
     );
     assert_eq!(out.coverage.files_read, 1);
     assert!(out.coverage.index_notes[0].contains("repeated word"));
+}
+
+#[tokio::test]
+async fn direct_continuations_do_not_spend_searches_or_hide_later_paths() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    let mut leads: Vec<_> = (0..LEADS)
+        .map(|i| serde_json::json!({"look_for":format!("missing {i}"),"why":"definition"}))
+        .collect();
+    leads.insert(
+        0,
+        serde_json::json!({"look_for":"src/pause.rs:2","why":"next"}),
+    );
+    leads.push(serde_json::json!({"look_for":"src/status.rs","why":"status"}));
+    leads.push(serde_json::json!({"look_for":"unresolved","why":"check it"}));
+    m.read = Box::new(move |_| Ok(serde_json::json!({"facts":[],"leads":leads}).to_string()));
+    let out = run(&m, &cfg(), ask("paused", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_read, 2);
+    let missed: Vec<_> = out
+        .coverage
+        .index_notes
+        .iter()
+        .filter(|s| s.starts_with("Lead not searched"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(missed, ["Lead not searched: unresolved"]);
 }
