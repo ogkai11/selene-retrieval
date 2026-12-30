@@ -21,11 +21,11 @@ use crate::dto::{AppView, ServiceSignal};
 use crate::state::ViewState;
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// [Ask] / [Improve prompt] (`answer`, `enhance_prompt`): the service bounds them itself (overall
-/// 150 s, Amendment 7.7), so the app waits a little longer than that. If even this runs out, the
+/// [Ask] / [Improve prompt] (`answer`, `enhance_prompt`): the service bounds them itself (170 s and
+/// 240 s, `sr_engine::answers`), so the app waits a little longer than that. If even this runs out, the
 /// app cancels the request (`requests.cancel`) so the provider isn't called and billed for an
 /// answer nobody will see (M4 tester: the 30 s default cut long answers off and left them running).
-pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+pub const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(270);
 
 /// Time limit for one app-RPC call.
 pub fn timeout_for(method: &str) -> Duration {
@@ -451,7 +451,7 @@ mod timeout_tests {
     #[test]
     fn ask_and_enhance_outlive_the_service_limit() {
         assert!(timeout_for(method::ANSWER) > Duration::from_secs(150));
-        assert!(timeout_for(method::ENHANCE_PROMPT) > Duration::from_secs(150));
+        assert!(timeout_for(method::ENHANCE_PROMPT) > Duration::from_secs(240));
         assert_eq!(timeout_for(method::FOLDERS_LIST), REQUEST_TIMEOUT);
     }
 }

@@ -8,6 +8,7 @@ import { commands, type AnswerView, type ConsentRow, type ResultFile, type Searc
 import { useProviderStatus } from "@/components/ConsentDialog";
 import { EmptyState } from "@/components/EmptyState";
 import { ErrorPanel } from "@/components/ErrorPanel";
+import { Coverage, MissingList, NOT_FOUND_TITLE } from "@/components/Findings";
 import { ScopeMenu } from "@/components/ScopeMenu";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -22,6 +23,7 @@ import {
   useAppView,
   useErrorToast,
 } from "@/lib/app";
+import { allowFullLook } from "@/lib/consent";
 import { modelName, thousands } from "@/lib/format";
 import { askConsent, focusSearchStore, requestLineStore, setRequestLine, startAddFolder, useStore } from "@/lib/store";
 import { ClipboardCopy, FolderOpen, FolderPlus, Search, SearchX, Sparkles, Square } from "lucide-react";
@@ -220,7 +222,9 @@ function AnswerPanel({
     const src = a.sources
       .map((s) => `[${s.n}] ${s.file_name} · ${s.folder_name} · lines ${s.line_start}–${s.line_end}`)
       .join("\n");
-    void copyText(src ? `${a.text}\n\nSources\n${src}` : a.text, "Answer copied.");
+    const missing = a.missing.map((m) => `- ${m.what}${m.looked_for ? ` (looked for: ${m.looked_for})` : ""}`).join("\n");
+    const parts = [a.text, src && `Sources\n${src}`, missing && `${NOT_FOUND_TITLE}\n${missing}`];
+    void copyText(parts.filter(Boolean).join("\n\n"), "Answer copied.");
   };
   return (
     <Card className="space-y-3" role="region" aria-labelledby={`${ids}-h`} aria-busy={state.kind === "working" || undefined}>
@@ -297,6 +301,12 @@ function AnswerPanel({
                 </ol>
               </div>
             )}
+            <MissingList missing={a.missing} />
+            <Coverage
+              coverage={a.coverage}
+              notes={a.notes}
+              onAllowFullLook={() => void allowFullLook().then((ok) => ok && onAskAgain())}
+            />
             <div className="flex flex-wrap items-center gap-3">
               <Button size="sm" variant="ghost" onClick={copyAnswer}>
                 <ClipboardCopy /> Copy answer

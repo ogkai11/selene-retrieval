@@ -194,9 +194,37 @@ export const ANSWER = {
   provider_name: "OpenAI",
   model: "gpt-example",
   rounds: 0,
+  missing: [],
+  notes: [],
+  coverage: null,
   no_good_match: false,
   no_folders: false,
 };
+
+export const COVERAGE = { files_in_scope: 503, files_considered: 503, files_read: 41, facts: 77, not_read: [] };
+
+/** A Prompt Enhancer result (page 28) with everything it can carry. */
+export function enhanced(over = {}) {
+  const place = { path: "C:\\Users\\test\\Projects\\src\\status.rs", rel_path: "src/status.rs", file_name: "status.rs", folder_name: "Projects" };
+  return {
+    prompt: "Show “Paused” in the status line.\n\nStart in `src/status.rs`, lines 12 to 30.",
+    thread: "01JTHREAD1",
+    questions: [
+      { question: "Warn or refuse?", why: "It decides the message people see.", options: ["Warn", "Refuse"], recommended: 0 },
+      { question: "Which languages?", why: "", options: ["English only", "All of them"], recommended: 1 },
+    ],
+    missing: [{ what: "A helper that shows banners", looked_for: "banner, notice" }],
+    places: [
+      { ...place, path: "C:\\Users\\test\\Projects\\README.md", rel_path: "README.md", file_name: "README.md", line_start: 4, line_end: 4, text: "Says what paused means.", essential: false },
+      { ...place, line_start: 40, line_end: 44, text: "Tests the line.", essential: false },
+      { ...place, line_start: 12, line_end: 30, text: "Writes the status line.", essential: true },
+    ],
+    coverage: { ...COVERAGE, not_read: ["notes/old.md"] },
+    notes: ["“Backup drive” can't be reached, so its newest files may be missing."],
+    provider_name: "OpenAI",
+    ...over,
+  };
+}
 
 function serviceClient(over = {}) {
   return {
@@ -259,6 +287,7 @@ export function defaults(view) {
     get_consents: [
       { purpose: "answer", allowed: true },
       { purpose: "enhance", allowed: false },
+      { purpose: "survey", allowed: false },
     ],
     get_answers_settings: { answers_enabled: true, deeper_answers: false, max_rounds: 2 },
     get_clients: {

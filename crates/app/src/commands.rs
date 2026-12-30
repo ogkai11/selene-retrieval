@@ -644,7 +644,7 @@ pub mod cmd {
         GroupRow, SettingsSaved, SkippedPageView,
     };
     use crate::index_move::{IndexLocationView, MoveCheckView};
-    use crate::search::{AnswerView, EnhanceView, SearchView};
+    use crate::search::{AnswerView, EnhanceView, ReplyInput, SearchView};
 
     /// Current state (the UI also listens to `StateChanged` pushes; this is only the first read).
     #[tauri::command]
@@ -1495,6 +1495,21 @@ pub mod cmd {
         request_id: String,
     ) -> Result<EnhanceView, UiError> {
         crate::search::enhance(&*ctx.link, &prompt, folder_ids, &request_id).await
+    }
+
+    /// [Update prompt] (page 28): the next version, from the user's answers and / or a note;
+    /// `edited` = the prompt after the user changed it by hand.
+    #[tauri::command]
+    #[specta::specta]
+    pub async fn refine_prompt(
+        ctx: State<'_, AppCtx>,
+        thread: String,
+        replies: Vec<ReplyInput>,
+        note: Option<String>,
+        edited: Option<String>,
+        request_id: String,
+    ) -> Result<EnhanceView, UiError> {
+        crate::search::refine(&*ctx.link, &thread, replies, note, edited, &request_id).await
     }
 
     // -----------------------------------------------------------------------------------------

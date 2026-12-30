@@ -162,6 +162,7 @@ pub fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             cmd::ask,
             cmd::cancel_request,
             cmd::enhance_prompt,
+            cmd::refine_prompt,
             cmd::get_activity,
             cmd::get_egress,
             cmd::get_service_clients,

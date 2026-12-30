@@ -326,6 +326,8 @@ pub enum ConsentPurpose {
     EmbedDoc,
     /// Your search text (remote embeddings).
     EmbedQuery,
+    /// Your file list and the full text of the files that matter (thorough answers and prompts).
+    Survey,
 }
 
 impl From<Purpose> for ConsentPurpose {
@@ -335,6 +337,7 @@ impl From<Purpose> for ConsentPurpose {
             Purpose::EmbedQuery => ConsentPurpose::EmbedQuery,
             Purpose::Rerank => ConsentPurpose::Rerank,
             Purpose::Enhance => ConsentPurpose::Enhance,
+            Purpose::Survey => ConsentPurpose::Survey,
             // validate_key / list_models are never asked separately (the click is the consent);
             // a block on them is shown with the answer wording, the closest plain description.
             Purpose::Answer | Purpose::Iterate | Purpose::ValidateKey | Purpose::ListModels => {
@@ -353,6 +356,7 @@ impl ConsentPurpose {
             ConsentPurpose::Rerank => "rerank",
             ConsentPurpose::EmbedDoc => "embed_doc",
             ConsentPurpose::EmbedQuery => "embed_query",
+            ConsentPurpose::Survey => "survey",
         }
     }
 
@@ -363,6 +367,7 @@ impl ConsentPurpose {
             "rerank" => ConsentPurpose::Rerank,
             "embed_doc" => ConsentPurpose::EmbedDoc,
             "embed_query" => ConsentPurpose::EmbedQuery,
+            "survey" => ConsentPurpose::Survey,
             _ => return None,
         })
     }

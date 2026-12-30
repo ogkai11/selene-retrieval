@@ -14,7 +14,7 @@ use sr_common::events::{
 use sr_common::ids::FolderId;
 use sr_common::tier::{EpPlan, Tier, TierDecision};
 
-use sr_common::api::{IndexMoveProgress, MovePhase, RequestKind, RequestPhase, RequestProgress};
+use sr_common::api::{IndexMoveProgress, MovePhase};
 
 use crate::policy::{self, IndexMissingView, PolicyView};
 
@@ -514,7 +514,7 @@ impl ViewState {
             EngineEvent::EgressRecorded { .. } => signal(ServiceSignal::EgressRecorded),
             EngineEvent::RequestProgress(p) => signal(ServiceSignal::RequestProgress {
                 request_id: p.request_id.clone(),
-                line: request_line(p),
+                line: p.step.line(p.kind),
             }),
             EngineEvent::IndexMoveProgress(p) => {
                 let changed = self.index_move.as_ref() != Some(p);
@@ -934,19 +934,6 @@ struct RawFolder {
     cloud_note: Option<String>,
 }
 
-/// Plain phase line of an Ask / Prompt Enhancer request (pages 27, 28).
-pub fn request_line(p: &RequestProgress) -> String {
-    match (p.kind, p.phase) {
-        (RequestKind::Enhance, _) => "Improving your prompt…".into(),
-        (RequestKind::Answer, RequestPhase::Writing) => "Writing the answer…".into(),
-        (RequestKind::Answer, RequestPhase::SearchingAgain) => match (p.round, p.max) {
-            (Some(n), Some(m)) => format!("Searching again (round {n} of {m})…"),
-            _ => "Searching again…".into(),
-        },
-        (RequestKind::Answer, _) => "Reading your files…".into(),
-    }
-}
-
 /// GB with one decimal ("1.4").
 fn gb(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss)] // display only
@@ -1239,7 +1226,7 @@ mod tests {
             fx.signal,
             Some(ServiceSignal::RequestProgress {
                 request_id: "r1".into(),
-                line: "Searching again (round 1 of 2)…".into()
+                line: "Looking again for what's missing (1 of 2)…".into()
             })
         );
         // Move progress: the shell says so; the dialog gets the line.
