@@ -21,24 +21,26 @@ Research before the design (papers and products on agentic search, "lost in the 
 
 | Step | Who | What |
 |---|---|---|
-| Map | code | Each indexed file appears by path, with its definitions, headings or opening words. Sections of up to about 20,000 characters have separate IDs, with line numbers for names and headings. Continuations share the path. |
-| Plan | the user's model | What has to be known (needs), searches in the words the files would use, literal names. |
-| Sweep | map grader | Independently nominates exact lines, ranges or entries to locate by meaning. Grades them must, likely or maybe. |
+| Map | code | Every indexed file has a path and an outline of its definitions, headings or opening words. Sections of up to about 20,000 characters have separate IDs, with line numbers for names and headings. Continuations share the path. |
+| Plan | the user's model | Describes the deliverable, groups questions by source of evidence, and names any literal terms to look up. Chooses how to review the file list. |
+| Sweep | map grader | Reviews every path. Can ask for detailed outlines or see all of them immediately. Independently nominates exact lines, ranges or entries to locate by meaning. Grades them must, likely or maybe. |
 | Gather | code | Searches the entire scoped index for the request, each need, the plan's searches and literal terms. A hit selects the passages touching it. An explicit range selects every passage touching those lines. A single landmark opens its containing indexed chunk. A nomination by ID opens the strongest local match within its entry. **Neither route can veto the other.** |
 | Read | readers | Read the union in parallel, including maybes. The grade, number of routes and search rank set priority. Each fact comes with 3 to 8 words copied from the passage. |
 | Check | code | Verify the quote in the supplied passage and correct the line range. Reject a fact without matching words. |
-| Follow | code + readers | Readers can request a follow-up for missing evidence. Follow-ups and second looks do not start further investigations. |
+| Follow | code + readers | Readers can request missing evidence. Once the initial reads finish, verify outstanding requests from follow-ups and second looks alongside other readers. |
 | Second look | reader model | A second reader revisits units containing essential quotes, knowing what the first one found. |
 | Decide | user’s model | For answers and prompts, check the evidence and ask for another round if needed, or write the result. With `context_answer(factsOnly: true)`, return the evidence directly, without this step. |
 | Places | code | In answers, expand lists such as `[[3, 8-12]]` and `[[rest]]`. In the Prompt Enhancer, expand inline references only. All places stay in the separate panel. |
 
-Planning and grading overlap. When the plan's local searches return, reading can begin while other map batches are still being graded. The map and readers share the same concurrency limit. A scope that fits one reading batch skips grading.
+The planner can choose a progressive review. The grader sees every file path, the request, the intended outcome and the plan's needs. It can send a file straight to a reader, ask for its outline to resolve an ambiguous path or find additional sections, or do both. A path nomination opens the best local match in that file. An outline nomination searches within the named section. Unreliable path grades go to the outline review. For work that requires reviewing every section, or if the planner gives no preference, grading starts with the full outlines.
+
+The initial local search informs the plan. An invalid or oversized plan gets one retry. If that fails, the full original request guides the search, the grader gets full outlines and the result carries a warning. Every need runs as a query, so a focused task can use a single need without generating alternative phrasings to meet a minimum. Local retrieval and grading overlap. Reading can begin while other batches are still being graded. The map and readers share the same concurrency limit. A scope that fits one reading batch skips grading.
 
 The service keeps valid nominations from each reply. A malformed location with a valid entry number triggers one retry for the affected entries. An unknown number or unusable reply triggers one retry on each half of the affected list, with fresh numbering and full paths at the start. The retries share the original grader’s slot. A failed retry leaves a gap only for the rows still in doubt. A search can still find and read passages from those rows. The count of files with a complete list review is independent of the count of files read.
 
 For unlocated nominations, one local scan scores each indexed chunk against the plan needs by cosine similarity. The best score across needs ranks passages within an entry. This works even in a file outside the global top results. It uses the existing scoped embeddings. A missing vector cannot veto a nomination. If ranking fails, the first passage of the entry is still available and a failure note accompanies the result.
 
-Each map section has smaller reading units of about 720 characters, split at line boundaries. One hybrid search selects up to 20 ranked hits. Literal terms occurring on up to 60 lines select every hit. More common terms get a separate ranked search across the whole index and a note. A hit spanning multiple units selects all of them. Overlaps share the same units, and neighbouring units can travel together. Readers can request precise continuations by path and line range. An unqualified file lead asks for the best local passage there. Up to 60 leads get follow-up searches of three hits each. A suggestion from a follow-up cannot block an independent first reader from requesting the same evidence. For suggestions beyond that hop, known unread locations go in `not_read` and unresolved topics go in the notes.
+Each map section has smaller reading units of about 720 characters, split at line boundaries and at the edges of indexed chunks. A hit opens the matching lines without routinely including text from adjacent chunks. One hybrid search selects up to 20 ranked hits. Literal terms occurring on up to 60 lines select every hit. More common terms get a separate ranked search across the whole index and a note. A hit spanning multiple units selects all of them. Overlaps share the same units, and neighbouring units can travel together. Readers can request precise continuations by path and line range. To trace repeated uses of a name, a reader can also give a file number from its current batch and a literal. The engine checks every indexed line of that file locally, resolves each matching passage and shares overlapping reads. It reports invalid references and unsuccessful lookups. An unqualified file lead asks for the best local passage there. Up to 60 leads get follow-up searches of three hits each. Independent initial reads have priority over requests from follow-ups and second looks. Outstanding requests can use the remaining search allowance for one final check while other readers finish. That check cannot start another round. Known unread locations go in `not_read` and unresolved topics go in the notes.
 
 The 24,000-character target sizes individual reader requests. It does not cap the total. A longer line is delivered across multiple requests with its original number. The app and survey no longer stop at a wall-clock deadline. Cancellation, provider failures and network connection and idle protections still apply. Progress counts distinct files with successfully returned passages after each report. A partial file counts once. Failed reads and ungraded sections that were not read stay in `not_read`, including on refinement. Adjacent unread passages in the same file with the same cause share a line range. A successful read splits the range. The optional `unassessed` list is the exact subset of `not_read` that lacked a reliable list grade and had no other nomination. Display those separately so that a failed list review does not look like thousands of missed selections.
 
@@ -90,7 +92,7 @@ What the rounds of tuning changed, over whole surveys (places that at least two 
 
 - **Sign-in programs cost more than they had to.** Claude Code sent the whole prompt a second time to name the session, and wrote every prompt to a one-hour cache at twice the input price, which a one-shot call never reads. Both are switched off for our calls (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, `DISABLE_PROMPT_CACHING`): the same call costs half with Opus, a third with Haiku. It also means a file's text is sent once, to the model the user chose.
 - **One reader process takes about 250 MB** for the seconds it runs (16 at a time: 3.8 GB). The number of readers follows the memory that is free: a quarter of it, between 3 and 16.
-- **A used-up plan is said at once.** The rate limiter used to sit out a provider's `Retry-After` of up to ten minutes in silence. Now only indexing in the background waits that long; whoever waits for an answer is told after 20 seconds, with the time left.
+- **A used-up plan is said at once.** The rate limiter used to sit out a provider's `Retry-After` of up to ten minutes in silence. Now only indexing in the background waits that long; a survey returns an error on quota exhaustion or a rate limit without an explicit retry interval of 15 seconds or less. This covers CLI errors with a reset time in prose.
 
 ### The background service at rest
 
@@ -130,7 +132,7 @@ Limits of the measurement: **the engine was tuned on these same ten tasks** (§3
 
 ### What the offline check measures
 
-The earlier readers' checked facts covered 125 of 127 essential and 545 of 598 needed places. In a local check, the saved nominations for those ten tasks overlapped 126 essential and 568 needed places. Splitting those same ranges into the new units and adding local hybrid hits overlapped 126 and 572. This used the ten original requests and the three available saved plans, 103 local queries in total, with a median query time of 21.8 ms on the Windows PC. The check counted a place if any of its lines overlapped. It treats earlier nominations as explicit line ranges. It does not measure new grading, automatic placement of unlocated nominations, or the checked facts of new readers. It cannot establish that coverage held. Fresh tasks and a comparison of work completed with each prompt remain open.
+The earlier readers' checked facts covered 125 of 127 essential and 545 of 598 needed places. In a local check, the saved nominations for those ten tasks overlapped 126 essential and 568 needed places. Combining those same ranges with local hybrid hits overlapped 126 and 572. The counts were the same with the earlier reading units and with just the exact saved ranges and hit lines. This used the ten original requests and the three available saved plans, 103 local queries in total, with a median query time of 21.8 ms on the Windows PC. The check counted a place if any of its lines overlapped. It treats earlier nominations as explicit line ranges. It does not measure new grading, automatic placement of unlocated nominations, or the checked facts of new readers. It cannot establish that coverage held. Fresh tasks and a comparison of work completed with each prompt remain open.
 
 ### One large-folder check, 2026-12-30
 
@@ -145,6 +147,31 @@ Two extension inputs used the same project with 4,542 files on the survey map. T
 | Checked facts | 633 | 1,035 |
 
 An intermediate version was cancelled after about six minutes and 515 grading or reading calls. That version opened every unit of a nominated map section and allowed follow-ups to start further investigations. The revised version locates nominations within files and follows leads one hop. Its service used 1,139,183 input tokens. Its final writer received all 1,035 facts, five unread locations and the notes. No reader timed out. Elapsed time was lower in this example, but input usage exceeded the earlier estimate. Neither the number of facts nor the time establishes recall.
+
+### Matched questions on 4,542 files, 2026-12-30
+
+For each of two drafts, the extension generated its question once. The control and each candidate received that exact question. The larger draft asked for research, a review and a plan. The smaller one asked for a quota fix and a unit test. Token counts here include provider-reported input, including cached input, for the service alone. The extension's planning and writing calls are separate.
+
+| Service test | Input tokens | Output tokens | Seconds | Files read | Checked facts |
+|---|---:|---:|---:|---:|---:|
+| Larger control | 1,264,313 | 147,213 | 99.7 | 644 | 1,112 |
+| Larger first path review | 996,187 | 159,595 | 107.8 | 933 | 1,176 |
+| Larger focused review | 644,239 | 97,689 | 101.9 | 473 | 715 |
+| Larger latest test | 843,535 | 141,404 | 118.7 | 564 | 715 |
+| Smaller control | 827,344 | 69,518 | 58.0 | 293 | 411 |
+| Smaller first path review | 535,923 | 71,533 | 60.1 | 312 | 403 |
+| Smaller focused review | 314,876 | 35,607 | 82.9 | 120 | 207 |
+| Smaller latest test | 356,875 | 49,127 | 74.6 | 138 | 194 |
+
+The first path review still selected more files and took longer on both requests. Its evidence overlapped 16 of 22 ranges cited in the larger control prompt and all 15 in the smaller one. A different question generated from the same larger draft previously used 1,430,437 service input tokens.
+
+The controls and first path reviews ran through a service. The focused review used a Rust test with an unoptimized engine and a copy of the same index. Timing includes loading the map and vector index. It does not establish a production speedup. The focused review reported zero unread selections but its evidence overlapped only 13 of 22 previously cited ranges on the larger request and 13 of 15 on the smaller one. A review of the facts found a real omission involving access to other people's data. Ranges alone cannot establish coverage.
+
+A subsequent experiment hit a provider limit. Nineteen reader calls failed. Its recorded 514,977 input tokens omit failed calls, and it produced no model rewrite. It is excluded from comparisons. The service now treats a rate limit without an explicit short retry as terminal.
+
+The latest test overlapped follow-up work with the remaining reads in the same unoptimized test environment. Both runs reported zero unread selections and zero unassessed locations. Checked facts overlapped 14 of 22 control citations on the larger task and 14 of 15 on the smaller one. The larger rewrite described a conditional confirmation rule as unconditional. The smaller one omitted how an adapter reports a refusal. Input fell by a factor of 1.50 and 2.32 respectively against the matched controls. Neither the threefold reduction nor equal coverage was demonstrated. The ten-task checked-fact benchmark has not been repeated on this version.
+
+For two further edits per draft, the Pi extension used the complete saved control evidence. The live planner and writer took 21.2 and 22.1 seconds for the larger request and 12.7 and 15.6 seconds for the smaller one. No new survey ran during these four edits. Switching topics caused the planner to request a new survey in both directions. These are individual runs with a replayed service response.
 
 ## 6. Limits
 
