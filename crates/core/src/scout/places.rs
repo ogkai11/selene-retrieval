@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::Fact;
 
 /// Replaces every `[[numbers]]` of the lead. On a line of its own it becomes a list, each fact at
-/// most once in the whole text; inside a sentence, the bare places. `answer`: facts are shown as
+/// most once in an answer. Prompts only expand places inside a sentence. `answer`: facts are shown as
 /// `[n]`, whose place is in the sources. Other double brackets (wiki links) stay as they are.
 pub(super) fn expand(
     text: &str,
@@ -21,8 +21,16 @@ pub(super) fn expand(
     let mut listed: BTreeSet<usize> = BTreeSet::new();
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
-        let alone = line.trim().trim_start_matches(['-', '*']).trim();
-        if alone.eq_ignore_ascii_case(REST) {
+        let alone = line
+            .trim()
+            .trim_start_matches(['-', '*'])
+            .trim()
+            .trim_matches('`');
+        if !answer {
+            if whole(alone).is_none() && !alone.eq_ignore_ascii_case(REST) {
+                out.push(inline(line, &by_n, &name, false));
+            }
+        } else if alone.eq_ignore_ascii_case(REST) {
             out.extend(rest(facts, &named, &name));
         } else if let Some(numbers) = whole(alone) {
             let new: Vec<&Fact> = numbers
@@ -30,7 +38,7 @@ pub(super) fn expand(
                 .filter(|n| listed.insert(*n))
                 .filter_map(|n| by_n.get(&n).copied())
                 .collect();
-            out.extend(list(&new, &name, answer));
+            out.extend(new.into_iter().map(|f| format!("- {} [{}]", f.text, f.n)));
         } else {
             out.push(inline(line, &by_n, &name, answer));
         }
@@ -127,41 +135,6 @@ fn range(a: u32, b: u32) -> String {
     }
 }
 
-/// One line per place, the path once per file.
-fn list(facts: &[&Fact], name: &impl Fn(&Fact) -> String, answer: bool) -> Vec<String> {
-    if answer {
-        return facts
-            .iter()
-            .map(|f| format!("- {} [{}]", f.text, f.n))
-            .collect();
-    }
-    let mut files: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for f in facts {
-        let file = name(f);
-        if files.last().is_none_or(|(n, _)| *n != file) {
-            files.push((file, Vec::new()));
-        }
-        let Some((_, places)) = files.last_mut() else {
-            continue;
-        };
-        let at = lines(f);
-        match places.iter_mut().find(|(l, _)| *l == at) {
-            Some((_, text)) => text.push_str(&format!("; {}", f.text)),
-            None => places.push((at, f.text.clone())),
-        }
-    }
-    let mut out = Vec::new();
-    for (file, places) in files {
-        if let [(at, text)] = places.as_slice() {
-            out.push(format!("- `{file}:{at}` {text}"));
-        } else {
-            out.push(format!("- `{file}`"));
-            out.extend(places.iter().map(|(at, t)| format!("  - `:{at}` {t}")));
-        }
-    }
-    out
-}
-
 fn inline(
     line: &str,
     by_n: &BTreeMap<usize, &Fact>,
@@ -172,6 +145,13 @@ fn inline(
     let mut rest = line;
     while let Some((before, after)) = rest.split_once("[[") {
         out.push_str(before);
+        if !answer
+            && let Some((inside, tail)) = after.split_once("]]")
+            && inside.trim().eq_ignore_ascii_case("rest")
+        {
+            rest = tail;
+            continue;
+        }
         let found = after
             .split_once("]]")
             .and_then(|(inside, tail)| Some((numbers(inside)?, tail)));
@@ -237,8 +217,7 @@ mod tests {
         let text = "Change:\n[[1-3, 4]]\nAlso see [[4]] and [[Daily note]].\n- [[4, 2, 77]]\nEnd";
         assert_eq!(
             expand(text, &f, name, false),
-            "Change:\n- `a.rs`\n  - `:3-9` opens the file\n  - `:20` closes it; never fails\n\
-             - `b.md:1-2` the rule\nAlso see `b.md:1-2` and [[Daily note]].\nEnd"
+            "Change:\nAlso see `b.md:1-2` and [[Daily note]].\nEnd"
         );
         assert_eq!(
             expand("So [[1,2]].\n[[4]]", &f, name, true),
@@ -270,8 +249,7 @@ mod tests {
         // Named in a sentence, in a list, or as [n] of an answer: not repeated.
         assert_eq!(
             expand("See [[4]].\n[[1-2]]\nAlso:\n[[rest]]", &f, name, false),
-            "See `b.md:1-2`.\n- `a.rs`\n  - `:3-9` opens the file\n  - `:20` closes it\nAlso:\n\
-             - `a.rs`: 20\n- `c.rs`: 10-20, 40-44"
+            "See `b.md:1-2`.\nAlso:"
         );
         assert_eq!(
             expand(
@@ -291,10 +269,7 @@ mod tests {
         for (text, want) in [
             ("[[]]", "[[]]"),
             ("[[9-3]]", "[[9-3]]"),
-            (
-                "[[2-999999999999]]",
-                "- `a.rs:20` closes it; never fails\n- `b.md:1-2` the rule",
-            ),
+            ("[[2-999999999999]]", ""),
             ("a [[1", "a [[1"),
             ("", ""),
         ] {

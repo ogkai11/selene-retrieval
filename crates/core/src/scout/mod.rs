@@ -647,10 +647,15 @@ impl<'a> Work<'a> {
                     .collect();
                 (w.facts_text(), missing)
             } else {
-                let missing = w.plan.needs.iter().map(|need| Missing {
-                    what: format!("Unverified from matching passages alone — {need}"),
-                    looked_for: need.clone(),
-                }).collect();
+                let missing = w
+                    .plan
+                    .needs
+                    .iter()
+                    .map(|need| Missing {
+                        what: format!("Unverified from matching passages alone — {need}"),
+                        looked_for: need.clone(),
+                    })
+                    .collect();
                 (w.passages_text(), missing)
             };
             let text = if text.is_empty() {
@@ -1220,7 +1225,8 @@ impl<'a> Work<'a> {
         }
         if twice {
             let failed: HashSet<_> = self.not_read.iter().map(|i| self.map[*i].card).collect();
-            self.coverage.files_considered = self.coverage.files_considered.saturating_sub(failed.len());
+            self.coverage.files_considered =
+                self.coverage.files_considered.saturating_sub(failed.len());
         }
         self.not_read.extend(self.claimed.keys().copied());
         let mut not_read = std::mem::take(&mut self.not_read);
@@ -1306,7 +1312,10 @@ impl<'a> Work<'a> {
             }
         }
         if at.is_empty() {
-            self.coverage.index_notes.push(format!("No match for reader lead “{}” ({}).", lead.look_for, lead.why));
+            self.coverage.index_notes.push(format!(
+                "No match for reader lead “{}” ({}).",
+                lead.look_for, lead.why
+            ));
         }
         for i in at {
             let c = self.claimed.entry(i).or_default();
