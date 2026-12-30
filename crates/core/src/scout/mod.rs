@@ -527,7 +527,7 @@ pub async fn survey(
 }
 
 struct MapBatch {
-    first: usize,
+    // Each grader gets small numbers starting at 1. Only the service needs global ids.
     sections: Vec<std::ops::Range<usize>>,
 }
 type Graded = (MapBatch, Option<[Vec<usize>; 3]>);
@@ -898,31 +898,33 @@ impl<'a> Work<'a> {
         starts.push(self.map.len());
         let mut parts: Vec<(String, MapBatch)> = Vec::new();
         let mut previous = None;
-        for (i, ends) in starts.windows(2).enumerate() {
+        for ends in starts.windows(2) {
             let section = ends[0]..ends[1];
             let spot = self.map[section.start];
             let p = self.part(section.start);
             let outline: String = p.outline.chars().take(per_line).collect();
-            let line = |path: &str| format!("{} {path} {outline}\n", i + 1);
             let name = self.name(spot.card);
-            let next = line(if previous == Some(spot.card) {
-                "="
-            } else {
-                &name
-            });
-            match parts.last_mut() {
-                Some((text, ids)) if text.len() + next.len() <= limits.sweep_part => {
+            if let Some((text, ids)) = parts.last_mut() {
+                let n = ids.sections.len() + 1;
+                let next = if previous == Some(spot.card) {
+                    format!("{n}={outline}\n")
+                } else {
+                    format!("{n} {name} {outline}\n")
+                };
+                // Even if every line matters, the response must fit SWEEP_TOKENS.
+                if n <= 800 && text.len() + next.len() <= limits.sweep_part {
                     text.push_str(&next);
                     ids.sections.push(section);
+                    previous = Some(spot.card);
+                    continue;
                 }
-                _ => parts.push((
-                    line(&name),
-                    MapBatch {
-                        first: i + 1,
-                        sections: vec![section],
-                    },
-                )),
             }
+            parts.push((
+                format!("1 {name} {outline}\n"),
+                MapBatch {
+                    sections: vec![section],
+                },
+            ));
             previous = Some(spot.card);
         }
         let n = parts.len();
@@ -968,15 +970,23 @@ impl<'a> Work<'a> {
             self.not_read.extend(ids.sections.into_iter().flatten());
             return;
         };
+        let mut invalid = false;
         for (grade, numbers) in (0u8..).zip(grades) {
             for n in numbers {
-                if let Some(section) = n.checked_sub(ids.first).and_then(|k| ids.sections.get(k)) {
+                if let Some(section) = n.checked_sub(1).and_then(|k| ids.sections.get(k)) {
                     for i in section.clone() {
                         let c = self.claimed.entry(i).or_default();
                         c.grade = Some(c.grade.map_or(grade, |g| g.min(grade)));
                     }
+                } else {
+                    invalid = true;
                 }
             }
+        }
+        // Preserve the good nominations even if the grader also returned an
+        // unresolvable one. We can't tell which other section it meant.
+        if invalid {
+            self.not_read.extend(ids.sections.into_iter().flatten());
         }
     }
 

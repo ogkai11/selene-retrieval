@@ -173,15 +173,22 @@ pub(super) fn parse_plan(text: &str) -> Option<Plan> {
 pub(super) fn parse_sweep(text: &str) -> Option<[Vec<usize>; 3]> {
     let v = extract_json(text)?;
     let read = |k: &str| -> Vec<usize> {
-        v.get(k)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|n| {
+        let Some(values) = v.get(k) else {
+            return Vec::new();
+        };
+        // Zero isn't a map number. Pass it on to mark an ambiguous batch
+        // instead of silently discarding a nomination.
+        let Some(numbers) = values.as_array() else {
+            return vec![0];
+        };
+        numbers
+            .iter()
+            .map(|n| {
                 n.as_u64()
                     .or_else(|| n.as_str().and_then(|s| s.trim().parse().ok()))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
             })
-            .filter_map(|n| usize::try_from(n).ok())
             .collect()
     };
     ["must", "likely", "maybe"]

@@ -1055,3 +1055,30 @@ async fn direct_continuations_do_not_spend_searches_or_hide_later_paths() {
         .collect();
     assert_eq!(missed, ["Lead not searched: unresolved"]);
 }
+
+#[tokio::test]
+async fn map_numbers_are_local_and_ambiguous_grades_leave_a_visible_gap() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["no match"]}"#.into();
+    m.sweep = Box::new(|map| {
+        if map.contains("1 src/status.rs ") {
+            Ok(r#"{"maybe":[1]}"#.into())
+        } else if map.contains("1 docs/rules.md ") {
+            Ok(r#"{"likely":["?"]}"#.into())
+        } else {
+            Ok(r#"{"must":[]}"#.into())
+        }
+    });
+    let mut c = cfg();
+    c.limits.sweep_part = 1;
+    let out = run(&m, &c, ask("no match", Goal::Facts), &s).await.unwrap();
+    assert_eq!(out.coverage.files_read, 1);
+    assert_eq!(out.coverage.files_considered, 3);
+    assert_eq!(out.coverage.not_read, ["docs/rules.md"]);
+    assert!(
+        m.requests(protocol::READ)[0].messages[1]
+            .content
+            .contains("src/status.rs")
+    );
+}
