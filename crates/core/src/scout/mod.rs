@@ -1577,15 +1577,30 @@ impl<'a> Work<'a> {
                 }
                 continue;
             }
-            let Some((id, term)) = lead
-                .look_for
-                .split_once('#')
-                .and_then(|(id, term)| Some((id.trim().parse::<usize>().ok()?, term.trim())))
-            else {
+            let Some((target, term)) = lead.look_for.split_once('#') else {
                 other.push(lead);
                 continue;
             };
-            let Some(p) = Piece::by_id(pieces, id).filter(|_| !term.is_empty()) else {
+            // A reader may copy the displayed path instead of its number.
+            // Only an exact, unambiguous path from this batch is a local
+            // lookup. Other strings can still be ordinary search queries.
+            let target = target.trim();
+            let term = term.trim();
+            let local = if let Ok(id) = target.parse() {
+                Piece::by_id(pieces, id)
+            } else {
+                let mut matches = pieces.iter().filter(|p| self.name(p.card) == target);
+                let Some(first) = matches.next() else {
+                    other.push(lead);
+                    continue;
+                };
+                if matches.any(|p| p.card != first.card) {
+                    other.push(lead);
+                    continue;
+                }
+                Some(first)
+            };
+            let Some(p) = local.filter(|_| !term.is_empty()) else {
                 self.coverage.index_notes.push(format!(
                     "Unverified follow-up: {} ({}).",
                     lead.look_for, lead.why

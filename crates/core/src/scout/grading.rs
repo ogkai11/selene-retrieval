@@ -156,11 +156,6 @@ pub(super) async fn grade(
     let mut out = Graded::default();
     let count = batch.rows.len();
     let retry = out.collect(desk, &head, batch, paths).await?;
-    if paths {
-        // If a compact list fails, grade the affected rows with the full outlines.
-        out.inspect.extend(retry.iter().map(|r| r.card));
-        return Ok(out);
-    }
     if !retry.is_empty() {
         let retried = retry.len();
         let size = if retried == count {
@@ -168,11 +163,17 @@ pub(super) async fn grade(
         } else {
             retried
         };
-        for group in pack(retry, false, desk.cfg.limits.sweep_part, size) {
-            let failed = out.collect(desk, &head, group, false).await?;
-            out.unassessed.extend(failed.into_iter().map(|r| r.section));
+        for group in pack(retry, paths, desk.cfg.limits.sweep_part, size) {
+            let failed = out.collect(desk, &head, group, paths).await?;
+            if paths {
+                // Recover a malformed path list before expanding hundreds of
+                // unrelated files. Every remaining doubt still gets an outline.
+                out.inspect.extend(failed.into_iter().map(|r| r.card));
+            } else {
+                out.unassessed.extend(failed.into_iter().map(|r| r.section));
+            }
         }
-        tracing::info!(target: "sr_core::scout", retried, unassessed = out.unassessed.len(), "file list repair done");
+        tracing::info!(target: "sr_core::scout", paths, retried, inspect = out.inspect.len(), unassessed = out.unassessed.len(), "file list repair done");
     }
     Ok(out)
 }

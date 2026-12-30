@@ -1383,7 +1383,14 @@ async fn uncertain_path_review_falls_back_to_all_affected_outlines() {
     let s = repo();
     let mut m = Models::new(&[]);
     m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
-    m.paths = Box::new(|_| Ok(r#"{"must":[1],"inspect":[999]}"#.into()));
+    m.paths = Box::new(|map| {
+        Ok(if map.contains("4 ./unrelated.rs") {
+            r#"{"must":[1],"inspect":[999]}"#
+        } else {
+            r#"{"inspect":[999]}"#
+        }
+        .into())
+    });
     m.sweep = Box::new(|map| {
         assert!(map.contains("1 docs/rules.md ") && map.contains("4 ./unrelated.rs "));
         Ok(r#"{"likely":[4]}"#.into())
@@ -1394,7 +1401,42 @@ async fn uncertain_path_review_falls_back_to_all_affected_outlines() {
     assert_eq!(out.coverage.files_read, 2);
     assert_eq!(out.coverage.files_considered, 4);
     assert!(out.coverage.not_read.is_empty());
-    assert_eq!(m.requests(protocol::PATHS).len(), 1);
+    assert_eq!(m.requests(protocol::PATHS).len(), 3);
+    assert_eq!(m.requests(protocol::SWEEP).len(), 1);
+}
+
+#[tokio::test]
+async fn repair_path_reviews_before_expanding_only_unresolved_files() {
+    let s = repo();
+    let mut m = Models::new(&[]);
+    m.plan = r#"{"needs":["unmatched"],"map":"progressive"}"#.into();
+    m.paths = Box::new(|map| {
+        Ok(if map.contains("4 ./unrelated.rs") {
+            "invalid"
+        } else if map.contains("1 docs/rules.md") {
+            r#"{"must":[1],"inspect":[2]}"#
+        } else {
+            assert!(map.contains("1 src/status.rs"));
+            r#"{"must":[1]}"#
+        }
+        .into())
+    });
+    m.sweep = Box::new(|map| {
+        assert!(map.contains("1 src/pause.rs "));
+        assert!(
+            !map.contains("rules.md")
+                && !map.contains("status.rs")
+                && !map.contains("unrelated.rs")
+        );
+        Ok(r#"{"likely":[1]}"#.into())
+    });
+    let out = run(&m, &cfg(), ask("unmatched", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(out.coverage.files_read, 3);
+    assert_eq!(out.coverage.files_considered, 4);
+    assert!(out.coverage.not_read.is_empty());
+    assert_eq!(m.requests(protocol::PATHS).len(), 3);
     assert_eq!(m.requests(protocol::SWEEP).len(), 1);
 }
 
@@ -1460,6 +1502,7 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
     let long: String = (1..=80)
         .map(|n| match n {
             1 => "entry point checks OriginalRule\n".to_string(),
+            40 => "other branch uses NextRule\n".to_string(),
             79 => "exception also uses originalrule\n".to_string(),
             _ => format!("ordinary unrelated line number {n}\n"),
         })
@@ -1469,7 +1512,7 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
     m.plan = r#"{"needs":["entry point"]}"#.into();
     m.read = Box::new(|pile| {
         Ok(if pile.contains("entry point checks") {
-        r#"{"facts":[],"leads":[{"look_for":"1#OriginalRule"},{"look_for":"1#OriginalRule"},{"look_for":"1#absent"},{"look_for":"999#OriginalRule"}]}"#
+        r#"{"facts":[],"leads":[{"look_for":"1#OriginalRule"},{"look_for":"1#OriginalRule"},{"look_for":"main.txt#NextRule"},{"look_for":"1#absent"},{"look_for":"999#OriginalRule"}]}"#
     } else {
         r#"{"facts":[],"leads":[]}"#
     }.into())
@@ -1484,7 +1527,8 @@ async fn requested_file_literal_reaches_the_last_use_without_sending_unrelated_p
         .collect::<String>();
     assert_eq!(sent.matches("entry point checks").count(), 1);
     assert_eq!(sent.matches("79|exception").count(), 1);
-    assert!(!sent.contains("40|ordinary"));
+    assert_eq!(sent.matches("40|other branch").count(), 1);
+    assert!(!sent.contains("63|ordinary"));
     assert!(!sent.contains("other.txt"));
     assert_eq!(out.coverage.files_read, 1);
     assert!(
