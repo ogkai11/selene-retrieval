@@ -60,6 +60,23 @@ Use identical indexed content, permissions, provider settings and a saved questi
 
 The report compares token counts, gaps and numbered fact locations. A control location overlaps when a candidate fact touches any of its lines in the same file. The script also reports reader-marked essential locations separately. Optionally save each complete enhancement as `prompt.md`. The comparison reports overlap with the control prompt’s inline references. It also checks whether each backticked path and line range exactly matches a fact in that run. Two different facts can overlap, and a fact can be supported elsewhere. Check the evidence and both final prompts against requirements recorded before the trial. Only the benchmark above uses the judged gold set.
 
+### Trace a specific gap
+
+Before testing a change, save the source locations for the requirements you want to check. Use one JSON object per line with an exact path and inclusive line numbers in the same indexed snapshot. For example, a row could be `{"id":"refusal","path":"src/adapter.rs","line_start":34,"line_end":42}`.
+
+For a saved run directory, also save the test harness’s complete `looked_at` array as `looked_at.json` if available. Each row has a `part` such as `"src/adapter.rs:31-46"` and a boolean `read`. A bare path represents a single-part file. The public MCP response alone does not identify which passages were read.
+
+```text
+python3 -I eval/coverage/compare_surveys.py --targets targets.jsonl <run-directory>
+python3 -I eval/coverage/compare_surveys.py --targets eval/coverage/gold.jsonl <saved-benchmark.jsonl> --task chunk-size-stuck
+```
+
+The second form reads saved `sr-bench-engine` prompt results. Omit `--task` to trace every task in the results file. For multiple tasks, include the task ID as `task` on each target. The output retains any `grade` and includes all grades in its counts.
+
+The report checks selection, completed reads, checked fact ranges and verified inline references separately. A reference counts only when its backticked path and range match a checked fact exactly. Each stage reports `full`, `partial` or `none` for the target lines after merging overlapping and adjacent ranges. A missing read trace or prompt gives `unknown` for the affected stages. This diagnostic uses exact lines without the benchmark’s ten-line allowance.
+
+Read the facts and final prose to check meaning. A reader can quote a branch without noticing an exception, a different location may establish the same point, and the writer may keep a requirement without citing its source.
+
 ## How it works
 
 **Corpora.** `sr` is this repository at commit `350f9ab`, without what `.seleneignore` excludes and without binary files (541 files). `selene` is the public Selene repository at the commit in `../corpora/selene-src/manifest.json`, only the files listed there, checked by sha256 (342 files). Both are data: nothing in them is run.

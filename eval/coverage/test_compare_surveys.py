@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from compare_surveys import compare
+from compare_surveys import compare, trace
 
 
 class PairedRuns(unittest.TestCase):
@@ -50,3 +50,67 @@ class PairedRuns(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.save(self.new, bad, 7)
                 compare(self.old, self.new)
+
+    def targets(self, *rows):
+        path = self.new / "targets.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return path
+
+    def test_unknown_trace_and_prompt_do_not_mean_missing(self):
+        targets = self.targets(dict(path="a", line_start=4, line_end=6))
+        row, = trace(self.new, targets)["targets"]
+        self.assertEqual(row["facts"], "full")
+        for stage in ("selected", "read", "verified_inline"):
+            self.assertEqual(row[stage], "unknown")
+
+    def test_no_evidence_after_a_completed_read(self):
+        targets = self.targets(dict(path="a", line_start=4, line_end=6))
+        self.save(self.new, "No evidence was found in the available passages.", 7)
+        (self.new / "looked_at.json").write_text(json.dumps([dict(part="a", read=True)]))
+        row, = trace(self.new, targets)["targets"]
+        self.assertEqual(row["read"], "full")
+        self.assertEqual(row["facts"], "none")
+
+    def test_adjacent_fragments_count_once_and_a_failed_one_leaves_a_hole(self):
+        targets = self.targets(dict(path="a", line_start=1, line_end=8),
+                               dict(path="b", line_start=3, line_end=5),
+                               dict(path="c", line_start=1, line_end=1))
+        parts = [{"part": "a:6-8", "read": True}, {"part": "a:3-5", "read": True},
+                 {"part": "a:1-2", "read": False}, {"part": "b", "read": True}]
+        (self.new / "looked_at.json").write_text(json.dumps(parts))
+        (self.new / "prompt.md").write_text("See `a:1-8` and `a:3-7`.")
+        result = trace(self.new, targets)
+        self.assertEqual(result["counts"]["selected"], {"full": 2, "none": 1})
+        self.assertEqual(result["counts"]["read"], {"partial": 1, "full": 1, "none": 1})
+        self.assertEqual(result["targets"][0]["verified_inline"], "partial")
+        self.assertEqual(result["targets"][1]["facts"], "none")
+        self.assertEqual(result["targets"][2]["read"], "none")
+
+    def test_unread_gap_between_overlapping_fragments(self):
+        targets = self.targets(dict(path="a", line_start=3, line_end=10))
+        parts = [{"part": "a:3-6", "read": True}, {"part": "a:5-8", "read": True},
+                 {"part": "a:10-12", "read": True}]
+        (self.new / "looked_at.json").write_text(json.dumps(parts))
+        self.assertEqual(trace(self.new, targets)["targets"][0]["selected"], "partial")
+        parts[2]["read"] = "false"
+        (self.new / "looked_at.json").write_text(json.dumps(parts))
+        with self.assertRaises(ValueError):
+            trace(self.new, targets)
+
+    def test_benchmark_tasks_cannot_share_reads_or_claims(self):
+        place = dict(path="a", line_start=3, line_end=7, grade="essential")
+        targets = self.targets(dict(place, task="x"), dict(place, task="y"))
+        rows = [dict(id="x", looked_at=[dict(part="a", read=True)], items=[place], prompt="No refs"),
+                dict(id="y", looked_at=[], items=[], prompt="See `a:3-7`")]
+        saved = self.new / "results.jsonl"
+        saved.write_text("\n".join(json.dumps(row) for row in rows))
+        result = trace(saved, targets)
+        self.assertEqual(result["counts"]["facts"], {"full": 1, "none": 1})
+        self.assertEqual(result["counts"]["verified_inline"], {"none": 2})
+        self.assertEqual(trace(saved, targets, "x")["counts"]["read"], {"full": 1})
+        with self.assertRaises(ValueError):
+            trace(self.new, targets)
+        with self.assertRaises(ValueError):
+            trace(saved, self.targets(place))
+        with self.assertRaises(ValueError):
+            trace(saved, targets, "unavailable")
