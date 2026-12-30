@@ -433,6 +433,42 @@ async fn what_a_reader_mentions_is_followed_at_once() {
     assert_eq!(m.lead_calls().len(), 1);
 }
 
+#[tokio::test]
+async fn small_second_looks_share_a_request_even_across_initial_grades() {
+    let s = shelf(&[
+        ("first.txt", "first decision"),
+        ("last.txt", "last decision"),
+    ]);
+    let mut m = Models::new(&[]);
+    m.sweep = Box::new(|_| Ok(r#"{"must":[1],"maybe":[2]}"#.into()));
+    m.read = Box::new(|pile| {
+        if pile.contains("<already_reported>") {
+            assert!(pile.contains("1|first decision") && pile.contains("1|last decision"));
+            assert_eq!(passage_id(pile, "first.txt"), 1);
+            assert_eq!(passage_id(pile, "last.txt"), 2);
+            return Ok(r#"{"facts":[{"f":2,"l":"1","q":"last decision","t":"Exception"}]}"#.into());
+        }
+        let quote = if pile.contains("1|first decision") {
+            "first decision"
+        } else {
+            "last decision"
+        };
+        Ok(serde_json::json!({"facts":[{"f":1,"l":"1","q":quote,"t":quote,"e":true}]}).to_string())
+    });
+    let out = run(&m, &cfg(), ask("rules", Goal::Facts), &s)
+        .await
+        .unwrap();
+    assert_eq!(m.requests(protocol::READ).len(), 3);
+    assert_eq!(out.memory.facts.len(), 3);
+    assert!(
+        out.memory
+            .facts
+            .iter()
+            .any(|f| f.rel_path == "last.txt" && f.text == "Exception")
+    );
+    assert!(out.coverage.not_read.is_empty());
+}
+
 /// One reader overlooks things: a second one goes over the essential parts, knows what was found,
 /// and only adds to it.
 #[tokio::test]

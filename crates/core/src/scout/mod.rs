@@ -1302,21 +1302,24 @@ impl<'a> Work<'a> {
             }
             sweep.fill((parallel - readers).min(parallel / 2));
             while readers + sweep.running.len() < parallel {
-                let mut pile = self.next_pile(self.open_parts(&taken));
+                let mut pile = self.next_pile(self.open_parts(&taken), false);
                 let second = pile.is_empty();
                 if second {
                     let mut open: Vec<usize> = essential.keys().copied().collect();
                     open.sort_by_key(|i| {
                         (self.claimed[i].tier(), std::cmp::Reverse(essential[i]), *i)
                     });
-                    pile = self.next_pile(open);
+                    pile = self.next_pile(open, true);
                 }
                 if pile.is_empty() {
                     break;
                 }
                 // Don't launch a fresh process for each individual lead while
                 // many other readers are still returning work to combine with it.
-                if readers > parallel / 2
+                // A small second look can share a request with essential
+                // passages from outstanding initial readers. Flush the tail
+                // when those readers finish, even if an unrelated lead stalls.
+                if (readers > parallel / 2 || (second && initial_readers > 0))
                     && pile.iter().map(|&i| self.part(i).chars).sum::<usize>()
                         < desk.cfg.limits.read_part / 2
                 {
@@ -1517,7 +1520,7 @@ impl<'a> Work<'a> {
 
     /// The first of `open` with others as much wanted, closest in the tree first: neighbours
     /// explain each other. A pile bounds one request, never the total reading.
-    fn next_pile(&self, mut open: Vec<usize>) -> Vec<usize> {
+    fn next_pile(&self, mut open: Vec<usize>, second: bool) -> Vec<usize> {
         let max = self.desk.cfg.limits.read_part;
         let Some(&first) = open.first() else {
             return Vec::new();
@@ -1526,12 +1529,17 @@ impl<'a> Work<'a> {
         let origin = self.claimed[&first].origin;
         // A grader and search can each find a different part of one
         // definition. Give the same reader both, even across priorities.
-        let files: HashSet<_> = open
-            .iter()
-            .filter(|&i| self.claimed[i].tier() == tier && self.claimed[i].origin == origin)
-            .map(|&i| self.map[i].card)
-            .collect();
-        open.retain(|i| self.claimed[i].origin == origin && files.contains(&self.map[*i].card));
+        open.retain(|i| self.claimed[i].origin == origin);
+        // Once a reader has marked a fact essential, its original discovery
+        // priority no longer needs a separate verification request.
+        if !second {
+            let files: HashSet<_> = open
+                .iter()
+                .filter(|&i| self.claimed[i].tier() == tier)
+                .map(|&i| self.map[i].card)
+                .collect();
+            open.retain(|i| files.contains(&self.map[*i].card));
+        }
         open.sort_by_key(|i| i.abs_diff(first));
         let (mut used, mut pile) = (0, Vec::new());
         for i in open {
