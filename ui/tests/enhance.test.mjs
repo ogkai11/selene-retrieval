@@ -301,13 +301,25 @@ test("update: an error keeps the version; a forgotten prompt offers [Improve pro
 
 // ------------------------------------------------------------------------------ what was found
 
+test("a failed file list review does not look like a permission issue", async () => {
+  const a = await app({
+    handlers: {
+      enhance_prompt: enhanced({ coverage: { ...COVERAGE, files_considered: 0, not_read: ["src/a.rs:3-7"] } }),
+    },
+  });
+  await improve(a);
+  assert.ok(main(a).includes("Looked at 0 of 503 files, read 41 (32 in part)"));
+  assert.ok(main(a).includes("Not read: 1 item"));
+  assert.ok(!main(a).includes("Allow a full look"));
+});
+
 test("result: missing, coverage, notes and places are all there, and accessible", async () => {
   const a = await app();
   await improve(a);
   const missing = a.one("Not found in your folders", "h3");
   assert.equal(missing.closest("details"), null, "never folded away");
   assert.ok(main(a).includes("Looked for: banner, notice"));
-  assert.ok(main(a).includes("Looked at all 503 files, read 41, checked 77 facts."));
+  assert.ok(main(a).includes("Looked at all 503 files, read 41 (32 in part), checked 77 facts."));
   assert.ok(main(a).includes("Not read: 1 file"));
   assert.ok(main(a).includes("“Backup drive” can't be reached"));
   const places = a.one("Places in your files (3 in 2 files)", "summary").parentElement;

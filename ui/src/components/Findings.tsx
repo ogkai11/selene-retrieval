@@ -36,12 +36,12 @@ const count = (n: number, one: string) => `${thousands(n)} ${one}${n === 1 ? "" 
 
 /** "Looked at all 503 files, read 41, checked 77 facts." */
 export function coverageText(c: CoverageView): string {
-  if (c.files_considered === 0) return "Used matching passages only.";
+  const partial = c.files_read_in_part ? ` (${thousands(c.files_read_in_part)} in part)` : "";
   const files =
     c.files_considered < c.files_in_scope
       ? `${thousands(c.files_considered)} of ${count(c.files_in_scope, "file")}`
       : `${c.files_considered > 1 ? "all " : ""}${count(c.files_considered, "file")}`;
-  return `Looked at ${files}, read ${thousands(c.files_read)}, checked ${count(c.facts, "fact")}.`;
+  return `Looked at ${files}, read ${thousands(c.files_read)}${partial}, checked ${count(c.facts, "fact")}.`;
 }
 
 function InfoLine({ icon: Icon, children }: { icon: typeof Info; children: ReactNode }) {
@@ -66,15 +66,18 @@ export function Coverage({
   onAllowFullLook: () => void;
   disabled?: boolean;
 }) {
-  const narrow = coverage?.files_considered === 0;
+  // A failed list review can also have zero files considered.
+  const narrow = notes.some((n) => n.startsWith(NARROW_NOTE_START));
+  const unread = coverage?.not_read ?? [];
+  const unit = unread.some((name) => /:\d+-\d+$/.test(name)) ? "item" : "file";
   // The line and its button already say what the service's own note says.
-  const shown = narrow ? notes.filter((n) => !n.startsWith(NARROW_NOTE_START)) : notes;
+  const shown = coverage && narrow ? notes.filter((n) => !n.startsWith(NARROW_NOTE_START)) : notes;
   if (!coverage && shown.length === 0) return null;
   return (
     <div className="space-y-2">
       {coverage && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <InfoLine icon={ScanSearch}>{coverageText(coverage)}</InfoLine>
+          <InfoLine icon={ScanSearch}>{narrow ? "Used matching passages only." : coverageText(coverage)}</InfoLine>
           {narrow && (
             <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={onAllowFullLook}>
               Allow a full look
@@ -82,11 +85,11 @@ export function Coverage({
           )}
         </div>
       )}
-      {coverage && coverage.not_read.length > 0 && (
+      {unread.length > 0 && (
         <details className="text-xs text-muted-foreground">
-          <summary className="cursor-pointer select-none">Not read: {count(coverage.not_read.length, "file")} that may matter</summary>
+          <summary className="cursor-pointer select-none">Not read: {count(unread.length, unit)} that may matter</summary>
           <ul className="mt-1 list-disc space-y-0.5 pl-5">
-            {coverage.not_read.map((f, i) => (
+            {unread.map((f, i) => (
               <li key={i} className="break-all">
                 {f}
               </li>

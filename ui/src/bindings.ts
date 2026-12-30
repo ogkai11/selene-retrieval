@@ -529,11 +529,11 @@ export type ConsentRow = {
 /**  What a survey looked at (Amendment 19). Counted by the service, never claimed by the model. */
 export type CoverageView = {
 	files_in_scope: number,
-	/**  0 = only matching passages were used (no permission to look at the file list). */
 	files_considered: number,
 	files_read: number,
+	files_read_in_part?: number,
 	facts: number,
-	/**  Files that may matter and were not read. */
+	/**  Files or passages that may matter and were not read. */
 	not_read: string[],
 };
 

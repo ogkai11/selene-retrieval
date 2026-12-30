@@ -201,7 +201,7 @@ export const ANSWER = {
   no_folders: false,
 };
 
-export const COVERAGE = { files_in_scope: 503, files_considered: 503, files_read: 41, facts: 77, not_read: [] };
+export const COVERAGE = { files_in_scope: 503, files_considered: 503, files_read: 41, files_read_in_part: 32, facts: 77, not_read: [] };
 
 /** A Prompt Enhancer result (page 28) with everything it can carry. */
 export function enhanced(over = {}) {

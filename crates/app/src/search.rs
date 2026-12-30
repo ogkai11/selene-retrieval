@@ -189,11 +189,12 @@ pub struct MissingView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct CoverageView {
     pub files_in_scope: u32,
-    /// 0 = only matching passages were used (no permission to look at the file list).
     pub files_considered: u32,
     pub files_read: u32,
+    #[serde(default)]
+    pub files_read_in_part: u32,
     pub facts: u32,
-    /// Files that may matter and were not read.
+    /// Files or passages that may matter and were not read.
     pub not_read: Vec<String>,
 }
 
@@ -632,6 +633,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(e.places[0].file_name, "a.rs");
+        assert_eq!(e.coverage.files_read_in_part, 1);
         assert_eq!((e.coverage.files_considered, e.coverage.facts), (503, 77));
         assert_eq!(
             (e.questions[0].options.len(), e.missing.len(), e.notes.len()),
