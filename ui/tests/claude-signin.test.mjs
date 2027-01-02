@@ -173,6 +173,51 @@ test("Providers & Keys: the sign-in provider row shows the account; no key to re
   await noViolations(a, "Providers (Claude sign in)");
 });
 
+test("Providers & Keys: each model can be set and reset without changing the other roles", async () => {
+  const st = {
+    ...PROVIDER,
+    provider: "codex", provider_name: "Codex (sign in)", key_saved: false, key_last4: "",
+    default_model: "astra-medium", default_sweep_model: "luna", default_reader_model: "luna",
+    sweep_model: null, reader_model: null,
+    models: [
+      { id: "astra-medium", name: "Astra (Medium)" },
+      { id: "luna", name: "Luna" },
+      { id: "terra-high", name: "Terra (High)" },
+    ],
+  };
+  const a = await app({ handlers: {
+    get_provider_status: () => ({ ...st }),
+    set_provider_model: ({ provider, role, model }) => {
+      assert.equal(provider, "codex");
+      st[role === "answer" ? "model" : role + "_model"] = model;
+      return { ...st };
+    },
+  } });
+  await a.nav("Providers & Keys");
+  await a.settle(20);
+  const triggers = () => [...a.document.querySelectorAll('main [role="combobox"]')];
+  const select = async (i, name) => {
+    const trigger = triggers()[i];
+    trigger.focus();
+    await a.key(trigger, "Enter");
+    const choice = a.one(name, '[role="option"]');
+    choice.focus();
+    await a.key(choice, "Enter");
+    await a.settle(30);
+  };
+  assert.equal(triggers().length, 3);
+  assert.deepEqual(triggers().map((t) => t.textContent), ["Automatic · Astra (Medium)", "Automatic · Luna", "Automatic · Luna"]);
+  await select(2, "Terra (High)");
+  await select(1, "Luna");
+  await select(0, "Astra (Medium)");
+  await select(1, "Automatic · Luna");
+  assert.deepEqual(triggers().map((t) => t.textContent), ["Astra (Medium)", "Automatic · Luna", "Terra (High)"]);
+  assert.deepEqual(a.calls.filter((c) => c.cmd === "set_provider_model").map((c) => [c.args.role, c.args.model]), [
+    ["reader", "terra-high"], ["sweep", "luna"], ["answer", "astra-medium"], ["sweep", null],
+  ]);
+  await noViolations(a, "Three independent model choices");
+});
+
 test("Providers & Keys: with another provider, the Claude (sign in) card switches after a confirm", async () => {
   const a = await app({
     handlers: {

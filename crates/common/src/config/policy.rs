@@ -479,8 +479,7 @@ impl Policy {
                 s.network.base_url.as_deref().or(default_local_url(&id)),
             )
         {
-            s.provider.provider = None;
-            s.provider.default_model = None;
+            s.provider.select(None);
             changed.push(paths::ALLOWED_PROVIDERS.to_string());
         }
         changed

@@ -38,10 +38,206 @@
       "protocol": "cli",
       "base_url": null,
       "base_url_by_model": {},
-      "default_model": "gpt-5.5",
-      "utility_model": "gpt-5.4-mini-low",
-      "reader_model": "gpt-6-luna",
+      "default_model": "gpt-6.3-astra-medium",
+      "utility_model": "gpt-6-luna-low",
+      "reader_model": "gpt-6-luna-low",
       "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra"
+        },
+        {
+          "id": "gpt-6.3-astra-low",
+          "name": "GPT-6.3 Astra (Low)"
+        },
+        {
+          "id": "gpt-6.3-astra-medium",
+          "name": "GPT-6.3 Astra (Medium)"
+        },
+        {
+          "id": "gpt-6.3-astra-high",
+          "name": "GPT-6.3 Astra (High)"
+        },
+        {
+          "id": "gpt-6.3-astra-xhigh",
+          "name": "GPT-6.3 Astra (Extra High)"
+        },
+        {
+          "id": "gpt-6.3-astra-max",
+          "name": "GPT-6.3 Astra (Max)"
+        },
+        {
+          "id": "gpt-6.3-astra-ultra",
+          "name": "GPT-6.3 Astra (Ultra)"
+        },
+        {
+          "id": "gpt-6.3-astra-persistent",
+          "name": "GPT-6.3 Astra (Persistent)"
+        },
+        {
+          "id": "gpt-6.2-astra",
+          "name": "GPT-6.2 Astra"
+        },
+        {
+          "id": "gpt-6.2-astra-low",
+          "name": "GPT-6.2 Astra (Low)"
+        },
+        {
+          "id": "gpt-6.2-astra-medium",
+          "name": "GPT-6.2 Astra (Medium)"
+        },
+        {
+          "id": "gpt-6.2-astra-high",
+          "name": "GPT-6.2 Astra (High)"
+        },
+        {
+          "id": "gpt-6.2-astra-xhigh",
+          "name": "GPT-6.2 Astra (Extra High)"
+        },
+        {
+          "id": "gpt-6.2-astra-max",
+          "name": "GPT-6.2 Astra (Max)"
+        },
+        {
+          "id": "gpt-6.2-astra-ultra",
+          "name": "GPT-6.2 Astra (Ultra)"
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol"
+        },
+        {
+          "id": "gpt-6.2-sol-low",
+          "name": "GPT-6.2 Sol (Low)"
+        },
+        {
+          "id": "gpt-6.2-sol-medium",
+          "name": "GPT-6.2 Sol (Medium)"
+        },
+        {
+          "id": "gpt-6.2-sol-high",
+          "name": "GPT-6.2 Sol (High)"
+        },
+        {
+          "id": "gpt-6.2-sol-xhigh",
+          "name": "GPT-6.2 Sol (Extra High)"
+        },
+        {
+          "id": "gpt-6.2-sol-max",
+          "name": "GPT-6.2 Sol (Max)"
+        },
+        {
+          "id": "gpt-6.2-sol-ultra",
+          "name": "GPT-6.2 Sol (Ultra)"
+        },
+        {
+          "id": "gpt-6.1-terra",
+          "name": "GPT-6.1 Terra"
+        },
+        {
+          "id": "gpt-6.1-terra-low",
+          "name": "GPT-6.1 Terra (Low)"
+        },
+        {
+          "id": "gpt-6.1-terra-medium",
+          "name": "GPT-6.1 Terra (Medium)"
+        },
+        {
+          "id": "gpt-6.1-terra-high",
+          "name": "GPT-6.1 Terra (High)"
+        },
+        {
+          "id": "gpt-6.1-terra-xhigh",
+          "name": "GPT-6.1 Terra (Extra High)"
+        },
+        {
+          "id": "gpt-6.1-terra-max",
+          "name": "GPT-6.1 Terra (Max)"
+        },
+        {
+          "id": "gpt-6.1-terra-ultra",
+          "name": "GPT-6.1 Terra (Ultra)"
+        },
+        {
+          "id": "gpt-6.1-sol",
+          "name": "GPT-6.1 Sol"
+        },
+        {
+          "id": "gpt-6.1-sol-low",
+          "name": "GPT-6.1 Sol (Low)"
+        },
+        {
+          "id": "gpt-6.1-sol-medium",
+          "name": "GPT-6.1 Sol (Medium)"
+        },
+        {
+          "id": "gpt-6.1-sol-high",
+          "name": "GPT-6.1 Sol (High)"
+        },
+        {
+          "id": "gpt-6.1-sol-xhigh",
+          "name": "GPT-6.1 Sol (Extra High)"
+        },
+        {
+          "id": "gpt-6.1-sol-max",
+          "name": "GPT-6.1 Sol (Max)"
+        },
+        {
+          "id": "gpt-6.1-sol-ultra",
+          "name": "GPT-6.1 Sol (Ultra)"
+        },
+        {
+          "id": "gpt-6-sol",
+          "name": "GPT-6 Sol"
+        },
+        {
+          "id": "gpt-6-sol-low",
+          "name": "GPT-6 Sol (Low)"
+        },
+        {
+          "id": "gpt-6-sol-medium",
+          "name": "GPT-6 Sol (Medium)"
+        },
+        {
+          "id": "gpt-6-sol-high",
+          "name": "GPT-6 Sol (High)"
+        },
+        {
+          "id": "gpt-6-sol-xhigh",
+          "name": "GPT-6 Sol (Extra High)"
+        },
+        {
+          "id": "gpt-6-sol-max",
+          "name": "GPT-6 Sol (Max)"
+        },
+        {
+          "id": "gpt-6-sol-ultra",
+          "name": "GPT-6 Sol (Ultra)"
+        },
+        {
+          "id": "gpt-6-luna",
+          "name": "GPT-6 Luna"
+        },
+        {
+          "id": "gpt-6-luna-low",
+          "name": "GPT-6 Luna (Low)"
+        },
+        {
+          "id": "gpt-6-luna-medium",
+          "name": "GPT-6 Luna (Medium)"
+        },
+        {
+          "id": "gpt-6-luna-high",
+          "name": "GPT-6 Luna (High)"
+        },
+        {
+          "id": "gpt-6-luna-xhigh",
+          "name": "GPT-6 Luna (Extra High)"
+        },
+        {
+          "id": "gpt-6-luna-max",
+          "name": "GPT-6 Luna (Max)"
+        },
         {
           "id": "gpt-6-astra",
           "name": "GPT-6 Astra"
@@ -502,6 +698,18 @@
       "sweep_model": "claude-haiku-5-5",
       "reader_model": "claude-sonnet-5-6",
       "models": [
+        {
+          "id": "claude-opus-5-6",
+          "name": "Claude Opus 5.6"
+        },
+        {
+          "id": "claude-sonnet-5-6",
+          "name": "Claude Sonnet 5.6"
+        },
+        {
+          "id": "claude-haiku-5-5",
+          "name": "Claude Haiku 5.5"
+        },
         {
           "id": "claude-fable-5-1",
           "name": "Claude Fable 5.1"

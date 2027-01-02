@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sr_common::api::{CliSigninStart, CliSigninState, CliSigninStatus};
 use sr_common::error::{Error, ErrorCode};
 use sr_common::events::EngineEvent;
+use sr_providers::LlmProvider;
 use sr_providers::cli::{CliKind, CliLlm, CliPath, discover};
 
 use crate::EngineHandle;
@@ -244,6 +245,13 @@ impl EngineHandle {
                 _ => kind.not_signed_in("the CLI reports no sign-in"),
             });
         }
+        // Use the same automatic choice as the picker if this account does not offer
+        // the preferred default. Never change a user's explicit choice on refresh.
+        let meta = self.provider_meta();
+        let mut spec = spec.clone();
+        if meta.has_catalog_for(&spec.id) {
+            spec.default_model.clone_from(&meta.default_model);
+        }
         let llm = CliLlm::new(
             kind,
             exe,
@@ -255,19 +263,20 @@ impl EngineHandle {
             provider_id: spec.id.clone(),
             display_name: spec.display_name.clone(),
             model: s.provider.default_model.clone().unwrap_or_default(),
-            sweeper: spec.sweeper().to_string(),
-            reader: spec.reader().to_string(),
+            sweeper: meta.survey_default(&spec, spec.sweeper()).to_string(),
+            reader: meta.survey_default(&spec, spec.reader()).to_string(),
             parallel: crate::llm::cli_readers(crate::win::free_ram()),
             llm: Arc::new(llm),
         })
     }
 
-    /// [Check and save] / [Check again] for a CLI sign-in provider: asks the CLI now; nothing is
-    /// sent to the provider. The model list is the provider table's hints.
+    /// [Check and save] / [Check again]. Sign-in is local. Codex can also refresh the
+    /// account's model list, without sending prompts or files. Older CLIs use the hints.
     pub(crate) async fn check_cli(
         &self,
         spec: &sr_providers::ProviderSpec,
-    ) -> Result<(Option<String>, Vec<sr_providers::ModelInfo>), Error> {
+        settings: &sr_common::config::Settings,
+    ) -> Result<Option<Vec<sr_providers::ModelInfo>>, Error> {
         let kind = kind_of(&spec.id)?;
         let (st, _) = self.probe(kind, true).await;
         if !st.cli_found {
@@ -279,10 +288,24 @@ impl EngineHandle {
                 None => kind.not_signed_in("the CLI reports no sign-in"),
             });
         }
-        Ok((
-            spec.default_model.clone(),
-            sr_providers::remote::discovery::registry_models(spec),
-        ))
+        if kind != CliKind::Codex {
+            return Ok(None);
+        }
+        let llm = CliLlm::new(
+            kind,
+            self.find_cli(kind).ok_or_else(|| kind.not_installed())?,
+            spec.clone(),
+            self.privacy_gate(),
+            &sr_providers::RemoteSettings::from_settings(settings),
+        );
+        match llm.list_models(&self.inner().shutdown).await {
+            Ok(models) => Ok(Some(models)),
+            Err(e) if e.code == ErrorCode::Cancelled => Err(e),
+            Err(e) => {
+                tracing::info!(target: "sr_engine::providers", code = %e.code, "Codex model list unavailable, using bundled models");
+                Ok(None)
+            }
+        }
     }
 
     /// The token of the removed OAuth design, if an earlier build stored one: deleted (once per

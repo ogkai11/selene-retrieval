@@ -142,6 +142,19 @@ pub async fn run(
     limit: Duration,
     label: &str,
 ) -> Result<Output> {
+    run_capped(exe, args, stdin, limit, label, STATUS_CAP).await
+}
+
+/// Model catalogs include long instruction templates. Only that command needs a larger
+/// stdout allowance. Keep stderr and ordinary status commands on the smaller limit.
+pub(super) async fn run_capped(
+    exe: &CliPath,
+    args: &[String],
+    stdin: Option<String>,
+    limit: Duration,
+    label: &str,
+    stdout_cap: u64,
+) -> Result<Output> {
     let dir = WorkDir::new()?;
     let mut cmd = command(exe, args, dir.path());
     cmd.stdin(if stdin.is_some() {
@@ -166,7 +179,7 @@ pub async fn run(
     let err = child.stderr.take();
     let work = async {
         let (stdout, stderr) =
-            tokio::join!(read_capped(out, STATUS_CAP), read_capped(err, STATUS_CAP));
+            tokio::join!(read_capped(out, stdout_cap), read_capped(err, STATUS_CAP));
         let status = wait_child(&mut child, job.as_ref()).await.ok();
         Output {
             code: status.and_then(|s| s.code()),

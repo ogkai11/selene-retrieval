@@ -355,11 +355,11 @@ async fn codex_status_and_exec() {
         "--sandbox read-only",
         "features.shell_tool=false",
         "mcp_servers={}",
-        "-m gpt-5.5 ",
+        "-m gpt-6.3-astra ",
+        "model_reasoning_effort=medium",
     ] {
         assert!(exec.contains(want), "{want}: {exec}");
     }
-    assert!(!exec.contains("model_reasoning_effort"), "{exec}");
     assert!(
         !exec.contains("dangerously") && !exec.contains("--search"),
         "{exec}"

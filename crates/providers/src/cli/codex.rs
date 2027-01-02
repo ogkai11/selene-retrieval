@@ -29,7 +29,7 @@ use sr_common::error::Error;
 
 use super::status::AuthInfo;
 use super::{CliKind, classify};
-use crate::llm::Effort;
+use crate::llm::{Effort, ModelInfo};
 
 /// Tool-like features switched off in every run (`-c features.<name>=false`). Unknown names
 /// are ignored by Codex, so the list may name features newer or older versions have.
@@ -92,8 +92,78 @@ pub fn overrides() -> Vec<String> {
 /// Reasoning efforts Selene's Codex ids end with (`-none` … `-ultra`, `lib/auth/codex-models.ts`;
 /// `minimal` from older ids). Passed as `-c model_reasoning_effort=<e>`.
 pub const EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
+
+/// Only keep visible model names and the efforts the CLI actually offers for each one.
+/// In particular, never retain the CLI's bundled instructions or hidden internal models.
+pub(super) fn catalog(text: &str) -> Option<Vec<ModelInfo>> {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        models: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        slug: String,
+        visibility: String,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        supported_reasoning_levels: Vec<Level>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Level {
+        effort: String,
+    }
+    let catalog: Catalog = serde_json::from_str(text).ok()?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |id: String, display_name: String| {
+        if super::llm::valid_model(&id) && seen.insert(id.clone()) {
+            out.push(ModelInfo {
+                id,
+                display_name,
+                context_tokens: None,
+            });
+        }
+    };
+    for entry in catalog.models {
+        if entry.visibility != "list" || !super::llm::valid_model(&entry.slug) {
+            continue;
+        }
+        let label = entry.display_name.trim();
+        let name = if label.is_empty() || label.len() > 120 || label.chars().any(char::is_control) {
+            &entry.slug
+        } else {
+            label
+        };
+        add(entry.slug.clone(), name.to_string());
+        for level in entry.supported_reasoning_levels {
+            if !EFFORTS.contains(&level.effort.as_str()) {
+                continue;
+            }
+            let mut label = level.effort.clone();
+            if label == "xhigh" {
+                label = "Extra High".into();
+            } else {
+                label[..1].make_ascii_uppercase();
+            }
+            add(
+                format!("{}-{}", entry.slug, level.effort),
+                format!("{name} ({label})"),
+            );
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
 
 /// Splits Selene's `gpt-5.4-low` / `gpt-6-astra-max` style ids into the model and a reasoning
 /// effort, using the provider table's Codex list (see [`split_model_in`]).
@@ -293,6 +363,39 @@ pub fn parse_line(line: &str) -> Event {
 mod tests {
     use super::*;
     use sr_common::error::ErrorCode;
+
+    #[test]
+    fn catalog_includes_only_visible_models_and_their_efforts() {
+        let models = catalog(
+            r#"{"models":[
+          {"slug":"gpt-next","display_name":"GPT Next","visibility":"list",
+            "base_instructions":"ignored","supported_reasoning_levels":[
+              {"effort":"medium"},{"effort":"medium"},{"effort":"xhigh"},{"effort":"invalid"}
+            ]},
+          {"slug":"gpt-hidden","visibility":"hide"},
+          {"slug":"--option","visibility":"list"},
+          {"slug":"gpt-next-lite","visibility":"list"}
+        ]}"#,
+        )
+        .unwrap_or_default();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "gpt-next",
+                "gpt-next-medium",
+                "gpt-next-xhigh",
+                "gpt-next-lite"
+            ]
+        );
+        assert_eq!(models[2].display_name, "GPT Next (Extra High)");
+        assert_eq!(
+            split_model("gpt-6.3-astra-persistent"),
+            ("gpt-6.3-astra".into(), Some("persistent"))
+        );
+        assert!(catalog(r#"{"models":[]}"#).is_none());
+        assert!(catalog(r#"{"models":["#).is_none());
+    }
 
     #[test]
     fn exec_args_lock_the_tools() {

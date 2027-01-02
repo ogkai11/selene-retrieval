@@ -56,7 +56,7 @@ const DISABLED: &[(&str, &str)] = &[("antigravity", "not_allowed_by_vendor")];
 const READERS: &[(&str, Option<&str>, &str)] = &[
     ("anthropic", Some("claude-haiku-5-5"), "claude-sonnet-5-6"),
     ("claudecode", Some("claude-haiku-5-5"), "claude-sonnet-5-6"),
-    ("codex", None, "gpt-6-luna"),
+    ("codex", None, "gpt-6-luna-low"),
 ];
 
 /// Display order (intake): Claude, Codex first, then Kimi, DeepSeek, OpenRouter, then the rest in
@@ -285,11 +285,8 @@ const POLICY: &[Policy] = &[
         key_url: Some("https://developers.openai.com/codex/cli"),
         // Selene's Codex list (`lib/auth/codex-models.ts`), legacy ids left out.
         models: Some(ModelSource::Codex),
-        // SR policy (owner request 2026-10-19, Amendment 11): Selene's DEFAULT_MODELS still say
-        // `gpt-5.4` / `gpt-5.4-low`. GPT-5.5 is the newest model we know Codex CLI 0.160 runs
-        // with a ChatGPT login; GPT-6 Astra / GPT-5.6 stay in the picker but are not the default
-        // until a CLI that accepts them is verified. Saved choices are never changed.
-        defaults: Some(("gpt-5.5", "gpt-5.4-mini-low")),
+        // Verified with Codex CLI 0.178. Pin the effort as the CLI default can vary.
+        defaults: Some(("gpt-6.3-astra-medium", "gpt-6-luna-low")),
     },
     Policy {
         // Amendment 10.2: the user's own Claude Code CLI and its login (`claude -p`).
@@ -721,6 +718,69 @@ fn non_empty(s: Option<&String>) -> Option<String> {
     s.filter(|s| !s.is_empty()).cloned()
 }
 
+/// Offline supplement for models verified with Codex 0.178 but missing from Selene.
+/// Never depend on a developer's login to generate the committed manifest. A successful
+/// provider check replaces these hints with the CLI's visible, account-specific catalog.
+fn codex_hints(selene: &[ModelRow]) -> Vec<ModelRow> {
+    let mut rows = Vec::new();
+    for (base, name) in [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+    ] {
+        rows.push(ModelRow {
+            id: base.into(),
+            name: name.into(),
+        });
+        for (effort, label) in [
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "Extra High"),
+            ("max", "Max"),
+            ("ultra", "Ultra"),
+            ("persistent", "Persistent"),
+        ] {
+            if (effort == "ultra" && base == "gpt-6-luna")
+                || (effort == "persistent" && base != "gpt-6.3-astra")
+            {
+                continue;
+            }
+            rows.push(ModelRow {
+                id: format!("{base}-{effort}"),
+                name: format!("{name} ({label})"),
+            });
+        }
+    }
+    supplement(rows, selene)
+}
+
+fn claude_hints(selene: &[ModelRow]) -> Vec<ModelRow> {
+    let rows = [
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ]
+    .into_iter()
+    .map(|(id, name)| ModelRow {
+        id: id.into(),
+        name: name.into(),
+    })
+    .collect();
+    supplement(rows, selene)
+}
+
+fn supplement(mut rows: Vec<ModelRow>, selene: &[ModelRow]) -> Vec<ModelRow> {
+    rows.extend_from_slice(selene);
+    let mut seen = std::collections::BTreeSet::new();
+    rows.retain(|m| seen.insert(m.id.clone()));
+    rows
+}
+
 pub fn build_manifest(reg: &Registry) -> Manifest {
     let mut ordered: Vec<&String> = ORDER_FIRST
         .iter()
@@ -754,8 +814,8 @@ pub fn build_manifest(reg: &Registry) -> Manifest {
                         None => (default_model, utility_model),
                     };
                     let models = match p.models {
-                        Some(ModelSource::ClaudeCode) => reg.claudecode_models.clone(),
-                        Some(ModelSource::Codex) => reg.codex_models.clone(),
+                        Some(ModelSource::ClaudeCode) => claude_hints(&reg.claudecode_models),
+                        Some(ModelSource::Codex) => codex_hints(&reg.codex_models),
                         None => Vec::new(),
                     };
                     let disabled = DISABLED
@@ -1164,10 +1224,15 @@ function getCodexModelDisplayName(modelId: string): string {
         let m = build_manifest(&reg);
         let c = m.providers.iter().find(|p| p.id == "codex");
         // SR's policy override wins over Selene's DEFAULT_MODELS (`gpt-5.4`).
-        assert_eq!(c.and_then(|p| p.default_model.as_deref()), Some("gpt-5.5"));
-        assert_eq!(c.map(|p| p.models.len()), Some(5));
-        // `gpt-5.5` isn't in this small list: the run fails instead of shipping a broken default.
-        assert!(verify(&m).is_err());
+        assert_eq!(
+            c.and_then(|p| p.default_model.as_deref()),
+            Some("gpt-6.3-astra-medium")
+        );
+        assert!(verify(&m).is_ok());
+        let ids = c.map(|p| p.models.as_slice()).unwrap_or_default();
+        assert!(ids.iter().any(|m| m.id == "gpt-6.1-terra-low"));
+        assert!(ids.iter().any(|m| m.id == "gpt-6-astra-max"));
+        assert!(!ids.iter().any(|m| m.id == "gpt-6-luna-ultra"));
         let a = m.providers.iter().find(|p| p.id == "anthropic");
         assert_eq!(a.map(|p| p.models.is_empty()), Some(true));
     }
